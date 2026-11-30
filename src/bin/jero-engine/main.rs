@@ -13,6 +13,7 @@
 use std::env;
 use std::os::fd::FromRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -24,6 +25,101 @@ use jero_engine::worker::cli::WorkerConfig;
 use jero_engine::worker::error::{EXIT_INVALID_ARGS, EXIT_PROTOCOL_ERROR};
 use jero_engine::worker::weights::LockedWeights;
 use jero_engine::worker::worker::WorkerEngine;
+use mu_ci_isolation::{DaemonSandboxSpec, MAX_K3_MEMLOCK_KB, apply_daemon_self_sandbox};
+
+const ENV_ENFORCE_LANDLOCK: &str = "JERO_ENGINE_ENFORCE_LANDLOCK";
+
+fn resolve_enforce_landlock() -> bool {
+    match env::var(ENV_ENFORCE_LANDLOCK) {
+        Ok(val) => !matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        ),
+        Err(_) => cfg!(target_os = "linux"),
+    }
+}
+
+fn bounded_memlock_limit_kb(ceiling_kb: u64) -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        let mut rlim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `getrlimit` writes to a valid stack-allocated `libc::rlimit`.
+        let rc = unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &raw mut rlim) };
+        if rc == 0 && rlim.rlim_max != libc::RLIM_INFINITY {
+            let hard_kb = rlim.rlim_max / 1024;
+            if hard_kb > 0 {
+                return ceiling_kb.min(hard_kb);
+            }
+        }
+    }
+    ceiling_kb
+}
+
+fn resolve_absolute_path(path: &Path) -> Option<PathBuf> {
+    if path.is_absolute() {
+        Some(path.to_path_buf())
+    } else {
+        env::current_dir().ok().map(|cwd| cwd.join(path))
+    }
+}
+
+fn build_daemon_sandbox_spec(config: &WorkerConfig) -> DaemonSandboxSpec {
+    let mut read_paths = vec![
+        PathBuf::from("/proc"),
+        PathBuf::from("/sys/devices/system/cpu"),
+        PathBuf::from("/usr"),
+        PathBuf::from("/lib"),
+        PathBuf::from("/lib64"),
+        PathBuf::from("/dev/null"),
+        PathBuf::from("/dev/urandom"),
+    ];
+    if let Some(abs_model) = resolve_absolute_path(&config.model_path) {
+        if let Some(parent) = abs_model.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            read_paths.push(parent.to_path_buf());
+        }
+        read_paths.push(abs_model);
+    }
+
+    let mut write_paths = vec![
+        PathBuf::from("/run/jero-runner"),
+        PathBuf::from("/run/k3"),
+        PathBuf::from("/tmp"),
+        PathBuf::from("/proc/set_ai_thread"),
+    ];
+    let tmp = env::temp_dir();
+    if tmp.is_absolute() && !write_paths.iter().any(|p| p == &tmp) {
+        write_paths.push(tmp);
+    }
+    if let Some(ref sock_path) = config.socket_path
+        && let Some(abs_sock) = resolve_absolute_path(sock_path)
+        && let Some(parent) = abs_sock.parent()
+        && !parent.as_os_str().is_empty()
+        && !write_paths.iter().any(|p| p == parent)
+    {
+        write_paths.push(parent.to_path_buf());
+    }
+
+    DaemonSandboxSpec {
+        service_name: "jero-engine".to_owned(),
+        memlock_limit_kb: bounded_memlock_limit_kb(MAX_K3_MEMLOCK_KB),
+        enforce_landlock: resolve_enforce_landlock(),
+        set_no_new_privs: true,
+        require_selinux: false,
+        require_apparmor: false,
+        read_paths,
+        write_paths,
+        exec_paths: Vec::new(),
+        bind_tcp_ports: Vec::new(),
+        connect_tcp_ports: Vec::new(),
+        scope_abstract_unix: false,
+        scope_signal: false,
+    }
+}
 
 #[allow(clippy::too_many_lines)]
 #[tokio::main]
@@ -104,6 +200,23 @@ async fn main() -> ExitCode {
             eprintln!(
                 "[jero-engine] pinned primary thread to core {primary_core} (mask: 0x{compute_mask:04X})"
             );
+        }
+    }
+
+    // 3b. Apply startup Landlock self-sandbox & bounded RLIMIT_MEMLOCK after weight lock and core pinning
+    let sandbox_spec = build_daemon_sandbox_spec(&config);
+    match apply_daemon_self_sandbox(&sandbox_spec) {
+        Ok(report) => {
+            if config.verbose {
+                eprintln!(
+                    "[jero-engine] self-sandbox active: memlock_bytes={}, no_new_privs={}, landlock={:?}",
+                    report.memlock_bytes, report.no_new_privs, report.landlock
+                );
+            }
+        }
+        Err(e) => {
+            eprintln!("[jero-engine error] failed to apply startup self-sandbox: {e}");
+            return ExitCode::from(EXIT_PROTOCOL_ERROR as u8);
         }
     }
 
