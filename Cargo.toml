@@ -57,6 +57,7 @@ jero-core = { version = "0.1.0", git = "https://github.com/LMA1980/jero-core.git
 jero-kernels-rvv = { version = "0.1.0", git = "https://github.com/LMA1980/jero-kernels-rvv.git", branch = "main", optional = true }
 jero-tokenizer = { version = "0.1.0", git = "https://github.com/LMA1980/jero-tokenizer.git", branch = "main" }
 libc = "0.2"
+mu-ci-isolation = { git = "https://github.com/LMA1980/mu-ci-isolation.git", rev = "198a89b8583163f38868a6081499355ee86708cd" }
 rayon = "1.12"
 sendfd = "0.4.5"
 serde = { version = "1.0", features = ["derive"] }
