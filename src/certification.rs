@@ -243,6 +243,34 @@ pub fn verify_parity_against_golden(
     min_cosine_sim: f64,
     max_abs_logit_err: f32,
 ) -> Result<(), String> {
+    verify_parity_against_golden_with_options(
+        actual,
+        golden,
+        min_cosine_sim,
+        max_abs_logit_err,
+        true,
+    )
+}
+
+/// Compares an evaluated [`ParityDumpReport`] against a pinned golden reference fixture with
+/// configurable multi-step greedy decode equality enforcement.
+///
+/// Always enforces exact `architecture`, `prompt_token_ids`, full `first_token_top_k` rank
+/// ordering, cosine similarity floor, `max_abs_logit_err`, `greedy_token_ids.len()`, and
+/// first-token greedy argmax (`greedy_token_ids[0]`). Setting `enforce_full_greedy_seq = false`
+/// allows autoregressive decode tokens at index `>= 1` to differ on hardware backends whose
+/// quantized activation integer dot (`Q8_0 x Q8_0`) diverges on near-ties from scalar `f32`.
+///
+/// # Errors
+///
+/// Returns a descriptive diagnostic string detailing the exact parity divergence if any check fails.
+pub fn verify_parity_against_golden_with_options(
+    actual: &ParityDumpReport,
+    golden: &ParityDumpReport,
+    min_cosine_sim: f64,
+    max_abs_logit_err: f32,
+    enforce_full_greedy_seq: bool,
+) -> Result<(), String> {
     verify_intrinsic_parity(actual, 1.0e-4)
         .map_err(|e| format!("actual dump failed intrinsic check: {e}"))?;
 
@@ -308,9 +336,18 @@ pub fn verify_parity_against_golden(
         }
     }
 
-    if actual.greedy_token_ids != golden.greedy_token_ids {
+    if enforce_full_greedy_seq {
+        if actual.greedy_token_ids != golden.greedy_token_ids {
+            return Err(format!(
+                "greedy_token_ids mismatch: actual {:?} != golden {:?}",
+                actual.greedy_token_ids, golden.greedy_token_ids
+            ));
+        }
+    } else if actual.greedy_token_ids.len() != golden.greedy_token_ids.len()
+        || actual.greedy_token_ids.first() != golden.greedy_token_ids.first()
+    {
         return Err(format!(
-            "greedy_token_ids mismatch: actual {:?} != golden {:?}",
+            "step-0 greedy token or length mismatch: actual {:?} vs golden {:?}",
             actual.greedy_token_ids, golden.greedy_token_ids
         ));
     }
@@ -954,6 +991,24 @@ mod tests {
         let mut wrong_greedy = golden.clone();
         wrong_greedy.greedy_token_ids = vec![10, 11, 14];
         assert!(verify_parity_against_golden(&wrong_greedy, &golden, 0.99, 1.0).is_err());
+        assert!(
+            verify_parity_against_golden_with_options(&wrong_greedy, &golden, 0.99, 1.0, false)
+                .is_ok(),
+            "step-0 greedy and sequence length match must pass when full greedy tail is relaxed"
+        );
+
+        let mut wrong_step0_greedy = golden.clone();
+        wrong_step0_greedy.greedy_token_ids = vec![11, 11, 12];
+        assert!(
+            verify_parity_against_golden_with_options(
+                &wrong_step0_greedy,
+                &golden,
+                0.99,
+                1.0,
+                false
+            )
+            .is_err()
+        );
 
         let mut drifted_logit = golden.clone();
         drifted_logit.first_token_top_k[0].logit = 9.0;

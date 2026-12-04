@@ -46,7 +46,7 @@ pub use certification::{
     DEFAULT_PARITY_TOP_K, ParityDumpReport, TopKLogitEntry, cosine_similarity_f64,
     encode_text_utf8_safe, evaluate_parity_snapshot, extract_top_k_logits, logit_sample_stddev,
     tokenize_prompt_utf8_safe, verify_intrinsic_parity, verify_parity_against_golden,
-    verify_prompt_sensitivity,
+    verify_parity_against_golden_with_options, verify_prompt_sensitivity,
 };
 pub use chat_template::{
     ChatMessage, ChatTemplate, ChatTemplateFamily, ChatTemplateKind, ChatTemplateOptions,
