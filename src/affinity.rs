@@ -742,6 +742,29 @@ fn process_sched_affinity_mask() -> Option<u64> {
     None
 }
 
+fn intersect_hw_and_process_affinity(
+    hardware_mask: u64,
+    allowed_mask: Option<u64>,
+    has_set_ai_thread: bool,
+) -> u64 {
+    let Some(allowed) = allowed_mask else {
+        return hardware_mask;
+    };
+    if has_set_ai_thread {
+        // On SpacemiT HMP kernels (`/proc/set_ai_thread`), caller threads start
+        // constrained to X100 (`0x00FF`) until worker threads register via `/proc/set_ai_thread`.
+        // Preserve hardware-online A100 bits (`0xFF00`) while still honoring any X100 cgroup mask.
+        let x100 = (hardware_mask & X100_CLUSTER_MASK) & allowed;
+        let a100 = hardware_mask & A100_CLUSTER_MASK;
+        let combined = x100 | a100;
+        if combined != 0 {
+            return combined;
+        }
+    }
+    let bounded = hardware_mask & allowed;
+    if bounded != 0 { bounded } else { hardware_mask }
+}
+
 impl CpuTopologyInspector for SystemCpuTopology {
     fn online_cpu_mask(&self) -> Result<u64, K3Error> {
         if let Ok(override_str) = std::env::var("K3_CPU_ONLINE_MASK") {
@@ -762,14 +785,9 @@ impl CpuTopologyInspector for SystemCpuTopology {
         }
 
         let allowed_mask = process_sched_affinity_mask();
+        let has_set_ai_thread = std::path::Path::new("/proc/set_ai_thread").exists();
         let intersect_allowed = |hardware_mask: u64| -> u64 {
-            if let Some(allowed) = allowed_mask {
-                let bounded = hardware_mask & allowed;
-                if bounded != 0 {
-                    return bounded;
-                }
-            }
-            hardware_mask
+            intersect_hw_and_process_affinity(hardware_mask, allowed_mask, has_set_ai_thread)
         };
 
         if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/online") {
@@ -4732,5 +4750,28 @@ mod tests {
             assert_eq!(total, 8);
             assert_eq!(local_counter.get(), 8);
         }
+    }
+
+    #[test]
+    fn test_intersect_hw_and_process_affinity_preserves_a100_with_set_ai_thread() {
+        // K3 HMP kernel (`/proc/set_ai_thread` present): caller sched_getaffinity = 0x00FF
+        // must preserve hardware-online A100 bits (0xFF00) before /proc/set_ai_thread promotion.
+        assert_eq!(
+            intersect_hw_and_process_affinity(0xFFFF, Some(0x00FF), true),
+            0xFFFF
+        );
+        assert_eq!(
+            intersect_hw_and_process_affinity(0xFFFF, Some(0x0003), true),
+            0xFF03
+        );
+        // Non-HMP sandbox (`/proc/set_ai_thread` absent): restrict to allowed cpuset.
+        assert_eq!(
+            intersect_hw_and_process_affinity(0x00FF, Some(0x0003), false),
+            0x0003
+        );
+        assert_eq!(
+            intersect_hw_and_process_affinity(0xFFFF, None, true),
+            0xFFFF
+        );
     }
 }
