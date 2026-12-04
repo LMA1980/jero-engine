@@ -306,7 +306,8 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_empty_model() {
-        let temp = std::env::temp_dir().join("k3_worker_empty_model.gguf");
+        let temp =
+            std::env::temp_dir().join(format!("k3_worker_empty_model_{}.gguf", std::process::id()));
         File::create(&temp).unwrap();
         let res = LockedWeights::open(&temp);
         let _ = std::fs::remove_file(&temp);
@@ -321,7 +322,8 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_valid_model_mapping() {
         let gguf_bytes = create_synthetic_gguf_v3("synthetic", 32, &[]);
-        let temp = std::env::temp_dir().join("k3_worker_valid_model.gguf");
+        let temp =
+            std::env::temp_dir().join(format!("k3_worker_valid_model_{}.gguf", std::process::id()));
         {
             let mut f = File::create(&temp).unwrap();
             f.write_all(&gguf_bytes).unwrap();
@@ -340,7 +342,10 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn test_exclusive_lock_conflict() {
         let gguf_bytes = create_synthetic_gguf_v3("synthetic", 32, &[]);
-        let temp = std::env::temp_dir().join("k3_worker_locked_model.gguf");
+        let temp = std::env::temp_dir().join(format!(
+            "k3_worker_locked_model_{}.gguf",
+            std::process::id()
+        ));
         {
             let mut f = File::create(&temp).unwrap();
             f.write_all(&gguf_bytes).unwrap();

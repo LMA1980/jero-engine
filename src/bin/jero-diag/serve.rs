@@ -71,13 +71,10 @@ pub fn run_ephemeral_openai_server<W: Write>(
             reason: "missing required --serve-openai <ip:port>".to_owned(),
         })?;
 
+    let _ime_guard = crate::bench::ImeOverrideGuard::apply(config.ime);
     let n_ctx = config.n_ctx.unwrap_or(512);
     let default_max_tokens = config.max_tokens.unwrap_or(64);
-    let profile = config.coord.unwrap_or(if config.phase_policy.is_some() {
-        CoordinationProfile::Rayon
-    } else {
-        CoordinationProfile::Spin
-    });
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
     let (worker_pool, locked_weights, recipe, resolved_policy, mut engine) =
@@ -358,8 +355,13 @@ fn process_chat_completions(
 
     let req_max_tokens = extract_requested_max_tokens(&payload).unwrap_or(default_max_tokens);
     let stop_strings = extract_stop_sequences(&payload);
+    let enable_thinking = payload
+        .get("chat_template_kwargs")
+        .and_then(|v| v.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| payload.get("enable_thinking").and_then(Value::as_bool));
 
-    let formatted_prompt = format_chat_messages(tokenizer, arch_name, &messages);
+    let formatted_prompt = format_chat_messages(tokenizer, arch_name, &messages, enable_thinking);
     let mut prompt_tokens = tokenizer
         .encode_formatted_prompt(&formatted_prompt, true)
         .map_err(|e| (400_u16, format!("prompt tokenization failed: {e}")))?;
@@ -951,6 +953,7 @@ fn format_chat_messages(
     tokenizer: &DiagTokenizer,
     arch_name: &str,
     messages: &[ChatMessage],
+    enable_thinking: Option<bool>,
 ) -> String {
     let extracted: Vec<(&str, String)> = messages
         .iter()
@@ -964,20 +967,33 @@ fn format_chat_messages(
             || single_text.contains("[INST]")
             || single_text.contains("<|start_header_id|>")
             || single_text.contains("<start_of_turn>")
+            || single_text.contains("<|turn>")
             || single_text.contains("<|user|>")
             || single_text.contains("<｜User｜>")
+            || single_text.contains("<|start_of_role|>")
         {
             return single_text.clone();
         }
     }
 
-    let tmpl = tokenizer.raw_chat_template().unwrap_or_default();
-    if tmpl.contains("<|im_start|>")
-        || matches!(
-            arch_name,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "dory" | "lfm2" | "lfm2moe"
-        )
-    {
+    if tokenizer.raw_chat_template().is_some() {
+        let chat_msgs: Vec<jero_engine::ChatMessage> = extracted
+            .iter()
+            .map(|(role, text)| jero_engine::ChatMessage::new(*role, text.as_str()))
+            .collect();
+        return tokenizer.format_messages_with_options(
+            &chat_msgs,
+            jero_engine::ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking,
+            },
+        );
+    }
+
+    if matches!(
+        arch_name,
+        "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "dory" | "lfm2" | "lfm2moe"
+    ) {
         let mut buf = String::new();
         if arch_name == "dory" {
             buf.push_str("<s>");
@@ -991,7 +1007,15 @@ fn format_chat_messages(
         }
         buf.push_str("<|im_start|>assistant\n");
         if arch_name == "dory" {
-            buf.push_str("<think></think>");
+            if enable_thinking == Some(true) {
+                buf.push_str("<think>\n");
+            } else {
+                buf.push_str("<think></think>");
+            }
+        } else if matches!(arch_name, "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe")
+            && enable_thinking == Some(false)
+        {
+            buf.push_str("<think>\n\n</think>\n\n");
         }
         return buf;
     }

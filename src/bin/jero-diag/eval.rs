@@ -677,16 +677,13 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
             architecture: "cli".to_owned(),
             reason: "missing required --model <path>".to_owned(),
         })?;
+    let _ime_guard = crate::bench::ImeOverrideGuard::apply(config.ime);
     let selected_suite = config.eval_suite.unwrap_or(EvalSuite::All);
     let eval_cfg = EvalSuiteConfig::from_diag_config(config);
     let n_ctx = eval_cfg.n_ctx;
     let max_tokens = eval_cfg.max_tokens;
     let apply_chat_template = !eval_cfg.raw_prompt;
-    let profile = config.coord.unwrap_or(if config.phase_policy.is_some() {
-        CoordinationProfile::Rayon
-    } else {
-        CoordinationProfile::Spin
-    });
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     // 1. Load dataset & reference baselines
     let all_items = load_eval_dataset(config.eval_dataset.as_deref())?;

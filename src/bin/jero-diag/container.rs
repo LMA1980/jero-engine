@@ -1,18 +1,22 @@
 //! Container-agnostic tokenizer hydration for `GGUF` and `SafeTensors` checkpoints in `jero-diag`.
+//!
+//! Backed directly by [`jero_tokenizer::GgufTokenizer`] and [`jero_tokenizer::HfTokenizer`],
+//! supporting single-sequence encoding, `(query, document)` pair encoding (`encode_pair_ids` with
+//! `token_type_ids`), unified [`jero_tokenizer::ChatTemplate`] formatting, and streaming decoding.
 
-use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use jero_core::{GgufFile, K3Error};
 use jero_engine::{
-    GenerationConfig, LockedModelWeights, ParsedModelContainer, detokenize_excluding_stop_tokens,
-    discover_stop_token_ids, encode_text_utf8_safe, format_single_turn_prompt,
-    tokenize_prompt_utf8_safe,
+    ChatMessage, ChatTemplateOptions, GenerationConfig, LockedModelWeights, ParsedModelContainer,
+    STOP_TOKEN_MARKERS, deduplicate_leading_bos, detokenize_excluding_stop_tokens,
+    discover_stop_token_ids, encode_text_utf8_safe, format_chat_messages_with_options,
+    format_single_turn_prompt, tokenize_prompt_utf8_safe,
 };
 use jero_tokenizer::{
-    DetokenizeStep, GgufTokenizer, SpecialTokens, StreamingDetokenizer, Tokenizer,
+    DetokenizeStep, GgufTokenizer, HfTokenizer, SpecialTokens, StreamingDetokenizer, Tokenizer,
 };
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 /// Unified tokenizer wrapper supporting both embedded `GGUF` tokenizers and Hugging Face
 /// `tokenizer.json` / `SafeTensors` metadata vocabularies.
@@ -20,246 +24,166 @@ use serde_json::Value;
 pub enum DiagTokenizer {
     /// Embedded GGUF BPE/SentencePiece/WordPiece tokenizer.
     Gguf(Box<GgufTokenizer>),
-    /// Hugging Face `tokenizer.json` or `SafeTensors` metadata vocabulary tokenizer.
-    Hf(HfJsonTokenizer),
+    /// Full Hugging Face `tokenizer.json` tokenizer (`WordPiece`, `BPE`, `Unigram`).
+    Hf(Box<HfTokenizer>),
 }
 
-/// Hugging Face JSON / `SafeTensors` vocabulary tokenizer.
-#[derive(Debug, Clone)]
-pub struct HfJsonTokenizer {
-    id_to_token: Vec<String>,
-    token_to_id: HashMap<String, u32>,
-    special_tokens: SpecialTokens,
-    chat_template: Option<String>,
+fn discover_hf_stop_token_ids(tok: &HfTokenizer) -> Vec<u32> {
+    let mut ids = Vec::new();
+    let mut push_unique = |id: u32| {
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    };
+    let special = tok.special_tokens();
+    if let Some(eos) = special.eos_token_id {
+        push_unique(eos);
+    }
+    if let Some(eot) = special.eot_token_id {
+        push_unique(eot);
+    }
+    for &id in &special.stop_tokens {
+        push_unique(id);
+    }
+    for marker in STOP_TOKEN_MARKERS {
+        if let Some(id) = tok.token_to_id(marker) {
+            push_unique(id);
+        }
+    }
+    ids
 }
 
-impl HfJsonTokenizer {
-    fn from_vocab_map(
-        mut id_map: BTreeMap<u32, String>,
-        special_tokens: SpecialTokens,
-        chat_template: Option<String>,
-    ) -> Result<Self, K3Error> {
-        if id_map.is_empty() {
-            return Err(K3Error::CapabilityMismatch {
-                architecture: "tokenizer".to_owned(),
-                reason: "tokenizer vocabulary cannot be empty".to_owned(),
-            });
-        }
-        let max_id = *id_map.keys().max().unwrap_or(&0) as usize;
-        let mut id_to_token = vec![String::new(); max_id + 1];
-        let mut token_to_id = HashMap::with_capacity(id_map.len());
-        for (id, tok) in std::mem::take(&mut id_map) {
-            if let Some(slot) = id_to_token.get_mut(id as usize) {
-                *slot = tok.clone();
-            }
-            token_to_id.insert(tok, id);
-        }
-        Ok(Self {
-            id_to_token,
-            token_to_id,
-            special_tokens,
-            chat_template,
-        })
+fn convert_vocab_object_to_unigram(vocab_obj: &Map<String, Value>) -> Option<Value> {
+    let mut pairs: Vec<(usize, String)> = Vec::with_capacity(vocab_obj.len());
+    let mut max_id = 0_usize;
+    for (tok, id_val) in vocab_obj {
+        let id = usize::try_from(id_val.as_u64()?).ok()?;
+        max_id = max_id.max(id);
+        pairs.push((id, tok.clone()));
     }
-
-    fn from_tokenizer_json_str(raw_json: &str, config_json: Option<&str>) -> Result<Self, K3Error> {
-        let root: Value =
-            serde_json::from_str(raw_json).map_err(|e| K3Error::CapabilityMismatch {
-                architecture: "tokenizer".to_owned(),
-                reason: format!("malformed tokenizer.json: {e}"),
-            })?;
-
-        let mut id_map = BTreeMap::new();
-        if let Some(vocab) = root
-            .get("model")
-            .and_then(|m| m.get("vocab"))
-            .and_then(Value::as_object)
-        {
-            for (tok, id_val) in vocab {
-                if let Some(id_u64) = id_val.as_u64()
-                    && let Ok(id) = u32::try_from(id_u64)
-                {
-                    id_map.insert(id, tok.clone());
-                }
-            }
-        }
-        if let Some(added) = root.get("added_tokens").and_then(Value::as_array) {
-            for entry in added {
-                if let (Some(id_u64), Some(content)) = (
-                    entry.get("id").and_then(Value::as_u64),
-                    entry.get("content").and_then(Value::as_str),
-                ) && let Ok(id) = u32::try_from(id_u64)
-                {
-                    id_map.insert(id, content.to_owned());
-                }
-            }
-        }
-
-        let mut special = SpecialTokens::default();
-        let mut chat_template = None;
-        if let Some(cfg_str) = config_json
-            && let Ok(cfg) = serde_json::from_str::<Value>(cfg_str)
-        {
-            let resolve_token_str = |key: &str| -> Option<String> {
-                match cfg.get(key) {
-                    Some(Value::String(s)) => Some(s.clone()),
-                    Some(Value::Object(obj)) => obj
-                        .get("content")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned),
-                    _ => None,
-                }
-            };
-            if let Some(bos_s) = resolve_token_str("bos_token") {
-                special.bos_token_id = id_map
-                    .iter()
-                    .find_map(|(&id, tok)| (*tok == bos_s).then_some(id));
-            }
-            if let Some(eos_s) = resolve_token_str("eos_token") {
-                special.eos_token_id = id_map
-                    .iter()
-                    .find_map(|(&id, tok)| (*tok == eos_s).then_some(id));
-            }
-            if let Some(pad_s) = resolve_token_str("pad_token") {
-                special.padding_token_id = id_map
-                    .iter()
-                    .find_map(|(&id, tok)| (*tok == pad_s).then_some(id));
-            }
-            if let Some(add_bos) = cfg.get("add_bos_token").and_then(Value::as_bool) {
-                special.add_bos_token = add_bos;
-            }
-            if let Some(tmpl) = cfg.get("chat_template").and_then(Value::as_str) {
-                chat_template = Some(tmpl.to_owned());
-            }
-        }
-
-        if special.bos_token_id.is_none() {
-            for cand in ["<s>", "<bos>", "<|begin_of_text|>"] {
-                if let Some((&id, _)) = id_map.iter().find(|(_, t)| t.as_str() == cand) {
-                    special.bos_token_id = Some(id);
-                    break;
-                }
-            }
-        }
-        if special.eos_token_id.is_none() {
-            for cand in ["</s>", "<eos>", "<|endoftext|>", "<|eot_id|>", "<|im_end|>"] {
-                if let Some((&id, _)) = id_map.iter().find(|(_, t)| t.as_str() == cand) {
-                    special.eos_token_id = Some(id);
-                    break;
-                }
-            }
-        }
-        for eot in ["<|eot_id|>", "<|im_end|>", "<end_of_turn>"] {
-            if let Some((&id, _)) = id_map.iter().find(|(_, t)| t.as_str() == eot) {
-                special.eot_token_id = Some(id);
-                break;
-            }
-        }
-
-        Self::from_vocab_map(id_map, special, chat_template)
+    if pairs.is_empty() || max_id > pairs.len().saturating_mul(4).saturating_add(1024) {
+        return None;
     }
-
-    fn encode_greedy(&self, text: &str, include_bos: bool) -> Result<Vec<u32>, K3Error> {
-        let mut out = Vec::new();
-        if include_bos
-            && self.special_tokens.add_bos_token
-            && let Some(bos) = self.special_tokens.bos_token_id
-        {
-            out.push(bos);
-        }
-
-        let mut cursor = 0_usize;
-        while cursor < text.len() {
-            let rem = &text[cursor..];
-            let mut matched = None;
-            let max_end = rem.len().min(64);
-            for end in (1..=max_end).rev() {
-                if !rem.is_char_boundary(end) {
-                    continue;
-                }
-                if let Some(&id) = self.token_to_id.get(&rem[..end]) {
-                    matched = Some((end, id));
-                    break;
-                }
-            }
-            if let Some((len, id)) = matched {
-                out.push(id);
-                cursor += len;
-                continue;
-            }
-
-            let ch = rem.chars().next().unwrap_or('\0');
-            let char_len = ch.len_utf8().max(1);
-            if ch == ' ' {
-                let sp = "\u{2581}";
-                let gp = "\u{0120}";
-                if let Some(&id) = self
-                    .token_to_id
-                    .get(sp)
-                    .or_else(|| self.token_to_id.get(gp))
-                {
-                    out.push(id);
-                    cursor += char_len;
-                    continue;
-                }
-            }
-
-            for &b in &rem.as_bytes()[..char_len] {
-                let upper = format!("<0x{b:02X}>");
-                let lower = format!("<0x{b:02x}>");
-                if let Some(&id) = self
-                    .token_to_id
-                    .get(&upper)
-                    .or_else(|| self.token_to_id.get(&lower))
-                    .or(self.special_tokens.padding_token_id.as_ref())
-                {
-                    out.push(id);
-                } else {
-                    return Err(K3Error::CapabilityMismatch {
-                        architecture: "tokenizer".to_owned(),
-                        reason: format!("unable to encode character '{ch}' (byte 0x{b:02X})"),
-                    });
-                }
-            }
-            cursor += char_len;
-        }
-        Ok(out)
+    let mut entries = vec![json!(["<unk>", -100.0]); max_id + 1];
+    for (id, tok) in pairs {
+        entries[id] = json!([tok, -1.0]);
     }
+    Some(json!({
+        "type": "Unigram",
+        "vocab": entries,
+    }))
 }
 
-impl Tokenizer for HfJsonTokenizer {
-    fn encode(&self, text: &str) -> Result<Vec<u32>, K3Error> {
-        self.encode_greedy(text, true)
-    }
-
-    fn decode(&self, tokens: &[u32]) -> Result<String, K3Error> {
-        let mut out = String::new();
-        for &tok in tokens {
-            if let Some(piece) = self.decode_piece(tok)? {
-                out.push_str(&piece);
-            }
-        }
-        Ok(out)
-    }
-
-    fn decode_piece(&self, token_id: u32) -> Result<Option<String>, K3Error> {
-        if self.special_tokens.is_stop(token_id) {
-            return Ok(None);
-        }
-        let raw = self
-            .id_to_token
-            .get(token_id as usize)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| K3Error::CapabilityMismatch {
+fn load_hf_tokenizer_from_files(
+    tok_path: &Path,
+    cfg_path: Option<&Path>,
+) -> Result<HfTokenizer, K3Error> {
+    let raw_tok = std::fs::read_to_string(tok_path).map_err(|err| K3Error::CapabilityMismatch {
+        architecture: "tokenizer".to_owned(),
+        reason: format!("failed to read '{}': {err}", tok_path.display()),
+    })?;
+    let raw_cfg = match cfg_path {
+        Some(p) => Some(
+            std::fs::read_to_string(p).map_err(|err| K3Error::CapabilityMismatch {
                 architecture: "tokenizer".to_owned(),
-                reason: format!("unknown token ID {token_id} in SafeTensors vocabulary"),
-            })?;
-        Ok(Some(raw.replace(['\u{2581}', '\u{0120}'], " ")))
+                reason: format!("failed to read '{}': {err}", p.display()),
+            })?,
+        ),
+        None => None,
+    };
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_tok)
+        && let Some(model_obj) = parsed.get_mut("model").and_then(Value::as_object_mut)
+        && model_obj.get("type").is_none()
+        && model_obj.get("merges").is_none()
+        && let Some(vocab_obj) = model_obj.get("vocab").and_then(Value::as_object)
+        && let Some(unigram_model) = convert_vocab_object_to_unigram(vocab_obj)
+    {
+        parsed["model"] = unigram_model;
+        if let Ok(normalized) = serde_json::to_string(&parsed) {
+            return HfTokenizer::from_json_with_config(&normalized, raw_cfg.as_deref());
+        }
+    }
+    HfTokenizer::from_json_with_config(&raw_tok, raw_cfg.as_deref())
+}
+
+fn build_hf_tokenizer_from_safetensors_metadata(
+    st: &jero_core::SafeTensorsFile<'_>,
+    tokens: Vec<String>,
+) -> Result<HfTokenizer, K3Error> {
+    let mut unigram_vocab = Vec::with_capacity(tokens.len());
+    let mut added_tokens = Vec::new();
+    for (idx, tok) in tokens.iter().enumerate() {
+        unigram_vocab.push(json!([tok, -1.0]));
+        if tok.starts_with('<') && tok.ends_with('>')
+            || matches!(
+                tok.as_str(),
+                "[CLS]" | "[SEP]" | "[PAD]" | "[UNK]" | "[MASK]"
+            )
+        {
+            added_tokens.push(json!({
+                "id": idx as u64,
+                "content": tok,
+                "special": true,
+                "normalized": false,
+            }));
+        }
     }
 
-    fn special_tokens(&self) -> &SpecialTokens {
-        &self.special_tokens
+    let tok_json = json!({
+        "version": "1.0",
+        "added_tokens": added_tokens,
+        "model": {
+            "type": "Unigram",
+            "vocab": unigram_vocab,
+        }
+    });
+
+    let parse_u32 = |key: &str| {
+        st.metadata_value(key)
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    };
+    let mut cfg_map = Map::new();
+    if let Some(bos_id) = parse_u32("tokenizer.ggml.bos_token_id")
+        && let Some(bos_str) = tokens.get(bos_id)
+    {
+        cfg_map.insert("bos_token".to_owned(), Value::String(bos_str.clone()));
     }
+    if let Some(eos_id) =
+        parse_u32("tokenizer.ggml.eos_token_id").or_else(|| parse_u32("eos_token_id"))
+        && let Some(eos_str) = tokens.get(eos_id)
+    {
+        cfg_map.insert("eos_token".to_owned(), Value::String(eos_str.clone()));
+    }
+    if let Some(pad_id) = parse_u32("tokenizer.ggml.padding_token_id")
+        && let Some(pad_str) = tokens.get(pad_id)
+    {
+        cfg_map.insert("pad_token".to_owned(), Value::String(pad_str.clone()));
+    }
+    if let Some(add_bos) = st
+        .metadata_value("tokenizer.ggml.add_bos_token")
+        .and_then(|v| v.trim().parse::<bool>().ok())
+    {
+        cfg_map.insert("add_bos_token".to_owned(), Value::Bool(add_bos));
+    }
+    if let Some(tmpl) = st.metadata_value("tokenizer.chat_template") {
+        cfg_map.insert("chat_template".to_owned(), Value::String(tmpl.to_owned()));
+    }
+
+    let raw_tok = serde_json::to_string(&tok_json).map_err(|e| K3Error::CapabilityMismatch {
+        architecture: st.architecture().to_owned(),
+        reason: format!("failed to serialize synthetic tokenizer.json: {e}"),
+    })?;
+    let raw_cfg = if cfg_map.is_empty() {
+        None
+    } else {
+        Some(serde_json::to_string(&Value::Object(cfg_map)).map_err(|e| {
+            K3Error::CapabilityMismatch {
+                architecture: st.architecture().to_owned(),
+                reason: format!("failed to serialize synthetic tokenizer_config.json: {e}"),
+            }
+        })?)
+    };
+    HfTokenizer::from_json_with_config(&raw_tok, raw_cfg.as_deref())
 }
 
 /// Loads a [`DiagTokenizer`] from either an embedded `GGUF` tokenizer or a `SafeTensors`
@@ -284,19 +208,10 @@ pub fn load_diag_tokenizer(
                 }
                 let hf_json_path = parent.join("tokenizer.json");
                 if hf_json_path.is_file() {
-                    let raw = std::fs::read_to_string(&hf_json_path).map_err(|e| {
-                        K3Error::CapabilityMismatch {
-                            architecture: st.architecture().to_owned(),
-                            reason: format!(
-                                "failed to read sibling '{}': {e}",
-                                hf_json_path.display()
-                            ),
-                        }
-                    })?;
-                    let cfg_str =
-                        std::fs::read_to_string(parent.join("tokenizer_config.json")).ok();
-                    return HfJsonTokenizer::from_tokenizer_json_str(&raw, cfg_str.as_deref())
-                        .map(DiagTokenizer::Hf);
+                    let cfg_path = parent.join("tokenizer_config.json");
+                    let cfg_opt = cfg_path.is_file().then_some(cfg_path.as_path());
+                    let tok = load_hf_tokenizer_from_files(&hf_json_path, cfg_opt)?;
+                    return Ok(DiagTokenizer::Hf(Box::new(tok)));
                 }
             }
 
@@ -304,33 +219,8 @@ pub fn load_diag_tokenizer(
                 && let Ok(tokens) = serde_json::from_str::<Vec<String>>(tokens_json)
                 && !tokens.is_empty()
             {
-                let mut id_map = BTreeMap::new();
-                for (idx, tok) in tokens.into_iter().enumerate() {
-                    if let Ok(id) = u32::try_from(idx) {
-                        id_map.insert(id, tok);
-                    }
-                }
-                let mut special = SpecialTokens::default();
-                let parse_u32 = |key: &str| {
-                    st.metadata_value(key)
-                        .and_then(|s| s.trim().parse::<u32>().ok())
-                };
-                special.bos_token_id = parse_u32("tokenizer.ggml.bos_token_id");
-                special.eos_token_id =
-                    parse_u32("tokenizer.ggml.eos_token_id").or_else(|| parse_u32("eos_token_id"));
-                special.eot_token_id = parse_u32("tokenizer.ggml.eot_token_id");
-                special.padding_token_id = parse_u32("tokenizer.ggml.padding_token_id");
-                if let Some(add_bos) = st
-                    .metadata_value("tokenizer.ggml.add_bos_token")
-                    .and_then(|v| v.trim().parse::<bool>().ok())
-                {
-                    special.add_bos_token = add_bos;
-                }
-                let chat_tmpl = st
-                    .metadata_value("tokenizer.chat_template")
-                    .map(str::to_owned);
-                return HfJsonTokenizer::from_vocab_map(id_map, special, chat_tmpl)
-                    .map(DiagTokenizer::Hf);
+                let tok = build_hf_tokenizer_from_safetensors_metadata(&st, tokens)?;
+                return Ok(DiagTokenizer::Hf(Box::new(tok)));
             }
 
             Err(K3Error::CapabilityMismatch {
@@ -344,14 +234,17 @@ pub fn load_diag_tokenizer(
     }
 }
 
-/// Streaming detokenizer abstraction over GGUF and `HfJsonTokenizer` vocabularies.
+/// Streaming detokenizer abstraction over GGUF and [`HfTokenizer`] vocabularies.
 #[derive(Debug)]
 pub enum DiagDetokenizer<'a> {
     /// Native GGUF streaming detokenizer.
     Gguf(StreamingDetokenizer<'a>),
-    /// Plain Hugging Face JSON streaming detokenizer.
+    /// Hugging Face `tokenizer.json` streaming detokenizer.
     Hf {
-        tok: &'a HfJsonTokenizer,
+        tok: &'a HfTokenizer,
+        emitted_ids: Vec<u32>,
+        emitted_text: String,
+        stop_ids: Vec<u32>,
         stopped: bool,
     },
 }
@@ -361,13 +254,33 @@ impl DiagDetokenizer<'_> {
     pub fn push_token(&mut self, token_id: u32) -> Result<DetokenizeStep, K3Error> {
         match self {
             Self::Gguf(inner) => inner.push_token(token_id),
-            Self::Hf { tok, stopped } => {
-                if tok.special_tokens.is_stop(token_id) {
+            Self::Hf {
+                tok,
+                emitted_ids,
+                emitted_text,
+                stop_ids,
+                stopped,
+            } => {
+                if stop_ids.contains(&token_id)
+                    || tok.special_tokens().is_stop(token_id)
+                    || tok.is_special_token(token_id)
+                {
                     *stopped = true;
                     return Ok(DetokenizeStep::Stop(String::new()));
                 }
+                emitted_ids.push(token_id);
+                if let Ok(decoded) = tok.decode_with_special_tokens(emitted_ids, true)
+                    && let Some(delta) = decoded.strip_prefix(emitted_text.as_str())
+                {
+                    let delta_owned = delta.to_owned();
+                    *emitted_text = decoded;
+                    return Ok(DetokenizeStep::Emit(delta_owned));
+                }
                 match tok.decode_piece(token_id)? {
-                    Some(piece) => Ok(DetokenizeStep::Emit(piece)),
+                    Some(piece) => {
+                        emitted_text.push_str(&piece);
+                        Ok(DetokenizeStep::Emit(piece))
+                    }
                     None => {
                         *stopped = true;
                         Ok(DetokenizeStep::Stop(String::new()))
@@ -401,7 +314,7 @@ impl DiagTokenizer {
     pub fn vocab_size(&self) -> usize {
         match self {
             Self::Gguf(tok) => tok.vocab_size(),
-            Self::Hf(tok) => tok.id_to_token.len(),
+            Self::Hf(tok) => tok.vocab_size(),
         }
     }
 
@@ -410,7 +323,7 @@ impl DiagTokenizer {
     pub fn special_tokens(&self) -> &SpecialTokens {
         match self {
             Self::Gguf(tok) => tok.special_tokens(),
-            Self::Hf(tok) => &tok.special_tokens,
+            Self::Hf(tok) => tok.special_tokens(),
         }
     }
 
@@ -419,20 +332,7 @@ impl DiagTokenizer {
     pub fn stop_token_ids(&self) -> Vec<u32> {
         match self {
             Self::Gguf(tok) => discover_stop_token_ids(tok),
-            Self::Hf(tok) => {
-                let mut ids = Vec::new();
-                for opt in [
-                    tok.special_tokens.eos_token_id,
-                    tok.special_tokens.eot_token_id,
-                ] {
-                    if let Some(id) = opt
-                        && !ids.contains(&id)
-                    {
-                        ids.push(id);
-                    }
-                }
-                ids
-            }
+            Self::Hf(tok) => discover_hf_stop_token_ids(tok),
         }
     }
 
@@ -457,12 +357,13 @@ impl DiagTokenizer {
         match self {
             Self::Gguf(tok) => tokenize_prompt_utf8_safe(tok, prompt, apply_chat_template, n_ctx),
             Self::Hf(tok) => {
-                let tokens = if apply_chat_template {
+                let mut tokens = if apply_chat_template {
                     let formatted = self.format_single_turn_prompt(prompt);
                     self.encode_formatted_prompt(&formatted, true)?
                 } else {
-                    tok.encode_greedy(prompt, true)?
+                    tok.encode(prompt)?
                 };
+                deduplicate_leading_bos(&mut tokens, tok.special_tokens().bos_token_id);
                 if n_ctx == 0 || tokens.len() >= n_ctx {
                     return Err(K3Error::ContextLengthExceeded {
                         requested_tokens: tokens.len(),
@@ -474,7 +375,7 @@ impl DiagTokenizer {
         }
     }
 
-    /// Encodes a pre-formatted prompt string with optional BOS deduplication.
+    /// Encodes a pre-formatted prompt string with single-BOS deduplication.
     pub fn encode_formatted_prompt(
         &self,
         text: &str,
@@ -485,27 +386,68 @@ impl DiagTokenizer {
                 jero_engine::encode_formatted_prompt_utf8_safe(tok, text, prepend_bos_once)
             }
             Self::Hf(tok) => {
-                let raw = tok.encode_greedy(text, false)?;
-                if prepend_bos_once
-                    && tok.special_tokens.add_bos_token
-                    && let Some(bos) = tok.special_tokens.bos_token_id
-                    && raw.first() != Some(&bos)
-                {
-                    let mut out = Vec::with_capacity(raw.len() + 1);
-                    out.push(bos);
-                    out.extend_from_slice(&raw);
-                    return Ok(out);
+                if prepend_bos_once {
+                    tok.encode_formatted(text)
+                } else {
+                    Ok(tok.encode_single(text, false)?.ids)
                 }
-                Ok(raw)
             }
         }
     }
 
-    /// Encodes unformatted text cleanly.
+    /// Encodes a `(query, document)` cross-encoder pair, returning `(ids, token_type_ids)`
+    /// (`[CLS] query [SEP] document [SEP]` with segment IDs `0`/`1` when applicable).
+    pub fn encode_pair_ids(
+        &self,
+        query: &str,
+        document: &str,
+    ) -> Result<(Vec<u32>, Vec<u32>), K3Error> {
+        match self {
+            Self::Hf(tok) => tok.encode_pair_ids(query, document),
+            Self::Gguf(tok) => {
+                let q_ids = tok.encode_without_bos(query)?;
+                let d_ids = tok.encode_without_bos(document)?;
+                let cls_id = tok
+                    .token_to_id("[CLS]")
+                    .or_else(|| tok.token_to_id("<s>"))
+                    .or(tok.special_tokens().bos_token_id);
+                let sep_id = tok
+                    .token_to_id("[SEP]")
+                    .or_else(|| tok.token_to_id("</s>"))
+                    .or(tok.special_tokens().eos_token_id);
+
+                let mut ids = Vec::with_capacity(q_ids.len() + d_ids.len() + 3);
+                let mut type_ids = Vec::with_capacity(q_ids.len() + d_ids.len() + 3);
+                if let Some(cls) = cls_id {
+                    ids.push(cls);
+                    type_ids.push(0);
+                }
+                ids.extend_from_slice(&q_ids);
+                type_ids.extend(std::iter::repeat_n(0_u32, q_ids.len()));
+                if let Some(sep) = sep_id {
+                    ids.push(sep);
+                    type_ids.push(0);
+                }
+                ids.extend_from_slice(&d_ids);
+                type_ids.extend(std::iter::repeat_n(1_u32, d_ids.len()));
+                if let Some(sep) = sep_id {
+                    ids.push(sep);
+                    type_ids.push(1);
+                }
+                Ok((ids, type_ids))
+            }
+        }
+    }
+
+    /// Encodes unformatted text cleanly with single-BOS deduplication.
     pub fn encode_text(&self, text: &str) -> Result<Vec<u32>, K3Error> {
         match self {
             Self::Gguf(tok) => encode_text_utf8_safe(tok, text),
-            Self::Hf(tok) => tok.encode_greedy(text, true),
+            Self::Hf(tok) => {
+                let mut ids = tok.encode(text)?;
+                deduplicate_leading_bos(&mut ids, tok.special_tokens().bos_token_id);
+                Ok(ids)
+            }
         }
     }
 
@@ -521,7 +463,7 @@ impl DiagTokenizer {
                 let filtered: Vec<u32> = tokens
                     .iter()
                     .copied()
-                    .take_while(|id| !stop_ids.contains(id) && !tok.special_tokens.is_stop(*id))
+                    .take_while(|id| !stop_ids.contains(id) && !tok.special_tokens().is_stop(*id))
                     .collect();
                 tok.decode(&filtered)
             }
@@ -549,11 +491,7 @@ impl DiagTokenizer {
     pub fn id_to_token(&self, token_id: u32) -> Option<&str> {
         match self {
             Self::Gguf(tok) => tok.id_to_token(token_id),
-            Self::Hf(tok) => tok
-                .id_to_token
-                .get(token_id as usize)
-                .filter(|s| !s.is_empty())
-                .map(String::as_str),
+            Self::Hf(tok) => tok.id_to_token(token_id),
         }
     }
 
@@ -562,7 +500,7 @@ impl DiagTokenizer {
     pub fn raw_chat_template(&self) -> Option<&str> {
         match self {
             Self::Gguf(tok) => tok.chat_template().raw_template(),
-            Self::Hf(tok) => tok.chat_template.as_deref(),
+            Self::Hf(tok) => tok.chat_template().raw_template(),
         }
     }
 
@@ -571,24 +509,41 @@ impl DiagTokenizer {
     pub fn format_single_turn_prompt(&self, prompt: &str) -> String {
         match self {
             Self::Gguf(tok) => format_single_turn_prompt(tok, prompt),
-            Self::Hf(tok) => {
-                if let Some(tmpl) = tok.chat_template.as_deref() {
-                    if tmpl.contains("<|im_start|>") {
-                        return format!(
-                            "<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n"
-                        );
-                    }
-                    if tmpl.contains("<start_of_turn>") {
-                        return format!(
-                            "<start_of_turn>user\n{prompt}<end_of_turn>\n<start_of_turn>model\n"
-                        );
-                    }
-                    if tmpl.contains("[INST]") {
-                        return format!("[INST] {prompt} [/INST]");
-                    }
-                }
-                prompt.to_owned()
-            }
+            Self::Hf(tok) => format_chat_messages_with_options(
+                tok.chat_template(),
+                tok.special_tokens(),
+                |id| tok.id_to_token(id),
+                |s| tok.token_to_id(s),
+                &[ChatMessage::user(prompt)],
+                ChatTemplateOptions::default(),
+            ),
+        }
+    }
+
+    /// Formats multi-turn [`ChatMessage`] inputs using unified [`jero_tokenizer::ChatTemplate`] rules.
+    #[must_use]
+    pub fn format_messages_with_options(
+        &self,
+        messages: &[ChatMessage],
+        options: ChatTemplateOptions,
+    ) -> String {
+        match self {
+            Self::Gguf(tok) => format_chat_messages_with_options(
+                tok.chat_template(),
+                tok.special_tokens(),
+                |id| tok.id_to_token(id),
+                |s| tok.token_to_id(s),
+                messages,
+                options,
+            ),
+            Self::Hf(tok) => format_chat_messages_with_options(
+                tok.chat_template(),
+                tok.special_tokens(),
+                |id| tok.id_to_token(id),
+                |s| tok.token_to_id(s),
+                messages,
+                options,
+            ),
         }
     }
 
@@ -599,6 +554,9 @@ impl DiagTokenizer {
             Self::Gguf(tok) => DiagDetokenizer::Gguf(tok.streaming_detokenizer()),
             Self::Hf(tok) => DiagDetokenizer::Hf {
                 tok,
+                emitted_ids: Vec::new(),
+                emitted_text: String::new(),
+                stop_ids: discover_hf_stop_token_ids(tok),
                 stopped: false,
             },
         }

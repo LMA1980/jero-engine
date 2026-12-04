@@ -49,8 +49,11 @@ pub use certification::{
     verify_prompt_sensitivity,
 };
 pub use chat_template::{
-    ChatTemplateFamily, detect_chat_template_family, detokenize_excluding_stop_tokens,
-    discover_stop_token_ids, encode_formatted_prompt_utf8_safe, format_single_turn_prompt,
+    ChatMessage, ChatTemplate, ChatTemplateFamily, ChatTemplateKind, ChatTemplateOptions,
+    STOP_TOKEN_MARKERS, deduplicate_leading_bos, detect_chat_template_family,
+    detokenize_excluding_stop_tokens, discover_stop_token_ids, encode_formatted_prompt_utf8_safe,
+    format_chat_messages_with_options, format_single_turn_prompt,
+    format_single_turn_prompt_with_options,
 };
 pub use engine::{
     CalibratedGuardrailScore, EnginePhase, EvaluationSummary, FsmDecisionConstraint,

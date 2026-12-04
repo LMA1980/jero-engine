@@ -1,12 +1,21 @@
 //! Model-family chat template framing, single-BOS coordination, multi-EOS/EOT discovery,
 //! and EOT-free detokenization helpers (`#152`, `#155`, `#156`).
+//!
+//! Unified directly onto [`jero_tokenizer::ChatTemplate`], [`jero_tokenizer::ChatTemplateKind`],
+//! and [`jero_tokenizer::ChatTemplateOptions`] so `Granite`, `Phi4`, `Qwen3` thinking control,
+//! `BitNet`, `Gemma` 2/3/4, `Llama3`, `Mistral`, `DeepSeekR1`, `FunctionGemma`, and `Dory` format
+//! consistently with `llama.cpp` and `Ollama`.
 
 use jero_core::K3Error;
-use jero_tokenizer::{DetokenizeStep, GgufTokenizer, Tokenizer};
+use jero_tokenizer::{DetokenizeStep, GgufTokenizer, SpecialTokens, Tokenizer};
+
+pub use jero_tokenizer::{
+    ChatMessage, ChatTemplate, ChatTemplateKind, ChatTemplateOptions, deduplicate_leading_bos,
+};
 
 use crate::certification::encode_chunk_without_bos;
 
-/// Canonical single-turn chat template family resolved from GGUF `tokenizer.chat_template`.
+/// Canonical single-turn chat template family resolved from `tokenizer.chat_template`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatTemplateFamily {
     /// No `tokenizer.chat_template` or unrecognized opaque template: passthrough without framing.
@@ -15,40 +24,90 @@ pub enum ChatTemplateFamily {
     CustomPlaceholder,
     /// Llama 3 / 3.1 / 3.2 / 3.3 (`<|start_header_id|>...<|end_header_id|>`).
     Llama3,
-    /// `ChatML` (`Qwen2`, `Qwen2.5`, `Qwen3`, `Yi`, `Dory`, etc. with `<|im_start|>`).
+    /// `ChatML` (`Qwen2`, `Qwen2.5`, `Qwen3`, `Dory`, etc. with `<|im_start|>`).
     ChatMl,
-    /// Phi-3 / Phi-4 (`<|user|>...<|end|>\n<|assistant|>`).
+    /// Phi-3 / Phi-3.5 (`<|user|>...<|end|>\n<|assistant|>`).
     Phi3,
-    /// Gemma 2 / Gemma 3 (`<start_of_turn>user...<end_of_turn>\n<start_of_turn>model`).
+    /// Phi-4 (`<|im_start|>role<|im_sep|>content<|im_end|>`).
+    Phi4,
+    /// IBM Granite (`<|start_of_role|>role<|end_of_role|>...<|end_of_text|>`).
+    Granite,
+    /// `BitNet` (`User: ...<|eot_id|>Assistant:`).
+    BitNet,
+    /// Gemma 2 / Gemma 3 (`<start_of_turn>`) and Gemma 4 (`<|turn>`).
     Gemma,
     /// Mistral / Llama 2 instruct (`[INST] ... [/INST]`).
     Mistral,
-    /// `DeepSeek` instruct (`<｜User｜>...<｜Assistant｜>`).
+    /// `DeepSeek-R1` instruct (`<｜User｜>...<｜Assistant｜>`).
     DeepSeek,
+    /// `FunctionGemma` tool-call template (`<start_function_call>`).
+    FunctionGemma,
+    /// Nexa Octopus template (`<nexa_`).
+    Octopus,
+    /// xLAM tool-call template (`<|tool_call|>`).
+    Xlam,
+}
+
+impl From<ChatTemplateKind> for ChatTemplateFamily {
+    fn from(kind: ChatTemplateKind) -> Self {
+        match kind {
+            ChatTemplateKind::Raw | ChatTemplateKind::Unsupported => Self::Plain,
+            ChatTemplateKind::PlaceholderPrompt | ChatTemplateKind::PlaceholderContent => {
+                Self::CustomPlaceholder
+            }
+            ChatTemplateKind::Llama3 => Self::Llama3,
+            ChatTemplateKind::ChatMl => Self::ChatMl,
+            ChatTemplateKind::Phi3 => Self::Phi3,
+            ChatTemplateKind::Phi4 => Self::Phi4,
+            ChatTemplateKind::Granite => Self::Granite,
+            ChatTemplateKind::BitNet => Self::BitNet,
+            ChatTemplateKind::Gemma => Self::Gemma,
+            ChatTemplateKind::Mistral => Self::Mistral,
+            ChatTemplateKind::DeepSeekR1 => Self::DeepSeek,
+            ChatTemplateKind::FunctionGemma => Self::FunctionGemma,
+            ChatTemplateKind::Octopus => Self::Octopus,
+            ChatTemplateKind::Xlam => Self::Xlam,
+        }
+    }
 }
 
 /// Known control/special template markers sorted longest-first at scan time.
 const CHAT_MARKERS: &[&str] = &[
     "<｜begin▁of▁sentence｜>",
     "<｜end▁of▁sentence｜>",
-    "<|end_of_sentence|>",
+    "<start_function_call>",
+    "<|begin_of_sentence|>",
     "<|start_header_id|>",
+    "<|end_of_sentence|>",
+    "<end_function_call>",
     "<|end_header_id|>",
     "<|begin_of_text|>",
+    "<|start_of_role|>",
     "<|end_of_text|>",
-    "<|endoftext|>",
+    "<|end_of_role|>",
     "<start_of_turn>",
+    "<|endoftext|>",
     "<|assistant|>",
     "<｜Assistant｜>",
     "<end_of_turn>",
-    "<|im_start|>",
     "<|Assistant|>",
-    "<|system|>",
+    "<|tool_call|>",
+    "<|im_start|>",
+    "<|im_sep|>",
     "<|im_end|>",
+    "<|system|>",
     "<|eot_id|>",
+    "<|eom_id|>",
     "<｜User｜>",
+    "<|/think|>",
+    "<|think|>",
+    "<nexa_end>",
+    "</think>",
+    "<think>",
     "<|user|>",
     "<|User|>",
+    "<|turn>",
+    "<turn|>",
     "[/INST]",
     "[INST]",
     "<|end|>",
@@ -59,87 +118,194 @@ const CHAT_MARKERS: &[&str] = &[
     "</s>",
 ];
 
-/// Canonical stop token strings across `ChatML`, Llama-3, Phi-3/4, Gemma 2/3, `DeepSeek`, and `SentencePiece`.
-const STOP_TOKEN_MARKERS: &[&str] = &[
+/// Canonical stop token strings across `ChatML`, Llama-3, Phi-3/4, Gemma 2/3/4, Granite,
+/// `DeepSeek`, `BitNet`, `FunctionGemma`, `Octopus`, and `SentencePiece`.
+pub const STOP_TOKEN_MARKERS: &[&str] = &[
     "<|eot_id|>",
+    "<|eom_id|>",
     "<|im_end|>",
     "<|end|>",
     "<end_of_turn>",
+    "<turn|>",
     "<｜end▁of▁sentence｜>",
     "<|end_of_sentence|>",
     "</s>",
     "<|endoftext|>",
     "<|end_of_text|>",
     "<|EOT|>",
+    "<nexa_end>",
+    "<end_function_call>",
 ];
 
 /// Leading BOS marker strings matched during single-BOS deduplication.
 const BOS_MARKERS: &[&str] = &[
     "<|begin_of_text|>",
     "<｜begin▁of▁sentence｜>",
+    "<|begin_of_sentence|>",
     "<bos>",
     "<s>",
 ];
 
-/// Detects the canonical chat-template family from a raw `tokenizer.chat_template` string.
+/// Detects the canonical chat-template family from a raw `tokenizer.chat_template` string
+/// using [`ChatTemplate::kind`].
 #[must_use]
 pub fn detect_chat_template_family(raw_template: &str) -> ChatTemplateFamily {
     let trimmed = raw_template.trim();
     if trimmed.is_empty() {
         return ChatTemplateFamily::Plain;
     }
-
-    let is_jinja =
-        trimmed.contains("{%") || trimmed.contains("{{-") || trimmed.contains("{{ message");
-    if !is_jinja && (trimmed.contains("{{prompt}}") || trimmed.contains("{{content}}")) {
-        return ChatTemplateFamily::CustomPlaceholder;
-    }
-
-    if trimmed.contains("<|start_header_id|>") {
-        return ChatTemplateFamily::Llama3;
-    }
-    if trimmed.contains("<|im_start|>") {
-        return ChatTemplateFamily::ChatMl;
-    }
-    if (trimmed.contains("<|user|>")
-        && (trimmed.contains("<|assistant|>") || trimmed.contains("<|end|>")))
-        || (trimmed.contains("<|assistant|>") && trimmed.contains("<|end|>"))
-    {
-        return ChatTemplateFamily::Phi3;
-    }
-    if trimmed.contains("<start_of_turn>") {
-        return ChatTemplateFamily::Gemma;
-    }
-    if trimmed.contains("[INST]") {
-        return ChatTemplateFamily::Mistral;
-    }
-    if trimmed.contains("<｜User｜>") || trimmed.contains("<|User|>") {
-        return ChatTemplateFamily::DeepSeek;
-    }
-
-    ChatTemplateFamily::Plain
+    ChatTemplate::new(Some(trimmed.to_owned())).kind().into()
 }
 
-fn resolve_template_bos_prefix(
-    tokenizer: &GgufTokenizer,
+fn resolve_template_bos_prefix<'a, F1, F2>(
     raw_template: &str,
-    literal_marker: &str,
-) -> String {
-    if raw_template.contains(literal_marker) {
-        return literal_marker.to_owned();
+    kind: ChatTemplateKind,
+    special: &SpecialTokens,
+    id_to_token: &F1,
+    token_to_id: &F2,
+) -> String
+where
+    F1: Fn(u32) -> Option<&'a str>,
+    F2: Fn(&str) -> Option<u32>,
+{
+    let candidate_literal = match kind {
+        ChatTemplateKind::Llama3 | ChatTemplateKind::BitNet => "<|begin_of_text|>",
+        ChatTemplateKind::Gemma | ChatTemplateKind::FunctionGemma => "<bos>",
+        ChatTemplateKind::DeepSeekR1 => {
+            if raw_template.contains("<｜User｜>") {
+                "<｜begin▁of▁sentence｜>"
+            } else {
+                "<|begin_of_sentence|>"
+            }
+        }
+        ChatTemplateKind::ChatMl
+        | ChatTemplateKind::Phi3
+        | ChatTemplateKind::Phi4
+        | ChatTemplateKind::Granite
+        | ChatTemplateKind::Mistral => "<s>",
+        _ => return String::new(),
+    };
+
+    for &marker in BOS_MARKERS {
+        if raw_template.contains(marker) {
+            return marker.to_owned();
+        }
     }
     if raw_template.contains("bos_token") {
-        if let Some(bos_id) = tokenizer.special_tokens().bos_token_id
-            && let Some(bos_str) = tokenizer.id_to_token(bos_id)
+        if let Some(bos_id) = special.bos_token_id
+            && let Some(bos_str) = id_to_token(bos_id)
             && !bos_str.is_empty()
         {
             return bos_str.to_owned();
         }
-        if tokenizer.token_to_id(literal_marker).is_some() {
-            return literal_marker.to_owned();
+        if token_to_id(candidate_literal).is_some() {
+            return candidate_literal.to_owned();
         }
     }
     String::new()
+}
+
+fn starts_with_any_bos_marker<'a, F>(text: &str, special: &SpecialTokens, id_to_token: &F) -> bool
+where
+    F: Fn(u32) -> Option<&'a str>,
+{
+    if let Some(bos_id) = special.bos_token_id
+        && let Some(bos_str) = id_to_token(bos_id)
+        && !bos_str.is_empty()
+        && text.starts_with(bos_str)
+    {
+        return true;
+    }
+    BOS_MARKERS.iter().any(|&m| text.starts_with(m))
+}
+
+/// Formats multi-turn [`ChatMessage`] inputs using [`ChatTemplate::format_messages_with_options`]
+/// and preserves explicit template BOS prefixes (`{{ bos_token }}` or literal markers) without
+/// duplicating BOS.
+#[must_use]
+pub fn format_chat_messages_with_options<'a, F1, F2>(
+    template: &ChatTemplate,
+    special: &SpecialTokens,
+    id_to_token: F1,
+    token_to_id: F2,
+    messages: &[ChatMessage],
+    options: ChatTemplateOptions,
+) -> String
+where
+    F1: Fn(u32) -> Option<&'a str>,
+    F2: Fn(&str) -> Option<u32>,
+{
+    let Some(raw) = template.raw_template() else {
+        return messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
+    let kind = template.kind();
+    let is_dory_chatml = kind == ChatTemplateKind::ChatMl
+        && trimmed.contains("<think>")
+        && trimmed.contains("reasoning effort");
+
+    let mut effective_options = options;
+    if is_dory_chatml && effective_options.enable_thinking.is_none() {
+        effective_options.enable_thinking = Some(false);
+    }
+
+    let formatted = if is_dory_chatml && messages.len() == 1 && messages[0].role == "user" {
+        template.format_dory_prompt(
+            &messages[0].content,
+            None,
+            effective_options.enable_thinking.unwrap_or(false),
+        )
+    } else {
+        template.format_messages_with_options(messages, effective_options)
+    };
+
+    if matches!(
+        kind,
+        ChatTemplateKind::Raw
+            | ChatTemplateKind::Unsupported
+            | ChatTemplateKind::PlaceholderPrompt
+            | ChatTemplateKind::PlaceholderContent
+    ) {
+        return formatted;
+    }
+
+    if !starts_with_any_bos_marker(&formatted, special, &id_to_token) {
+        let bos = resolve_template_bos_prefix(trimmed, kind, special, &id_to_token, &token_to_id);
+        if !bos.is_empty() {
+            return format!("{bos}{formatted}");
+        }
+    }
+    formatted
+}
+
+/// Formats a single-turn user prompt according to the GGUF `tokenizer.chat_template`
+/// with explicit [`ChatTemplateOptions`] (including `Qwen3` `enable_thinking` control).
+#[must_use]
+pub fn format_single_turn_prompt_with_options(
+    tokenizer: &GgufTokenizer,
+    user_prompt: &str,
+    options: ChatTemplateOptions,
+) -> String {
+    format_chat_messages_with_options(
+        tokenizer.chat_template(),
+        tokenizer.special_tokens(),
+        |id| tokenizer.id_to_token(id),
+        |tok| tokenizer.token_to_id(tok),
+        &[ChatMessage::user(user_prompt)],
+        options,
+    )
 }
 
 /// Formats a single-turn user prompt according to the GGUF `tokenizer.chat_template`.
@@ -148,68 +314,10 @@ fn resolve_template_bos_prefix(
 /// through unmodified.
 #[must_use]
 pub fn format_single_turn_prompt(tokenizer: &GgufTokenizer, user_prompt: &str) -> String {
-    let Some(raw) = tokenizer.chat_template().raw_template() else {
-        return user_prompt.to_owned();
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return user_prompt.to_owned();
-    }
-
-    match detect_chat_template_family(trimmed) {
-        ChatTemplateFamily::Plain => user_prompt.to_owned(),
-        ChatTemplateFamily::CustomPlaceholder => {
-            if trimmed.contains("{{prompt}}") {
-                trimmed.replace("{{prompt}}", user_prompt)
-            } else {
-                trimmed.replace("{{content}}", user_prompt)
-            }
-        }
-        ChatTemplateFamily::Llama3 => {
-            let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<|begin_of_text|>");
-            format!(
-                "{bos}<|start_header_id|>user<|end_header_id|>\n\n{user_prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
-            )
-        }
-        ChatTemplateFamily::ChatMl => {
-            if trimmed.contains("<think>") && trimmed.contains("reasoning effort") {
-                return tokenizer
-                    .chat_template()
-                    .format_dory_prompt(user_prompt, None, false);
-            }
-            let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<s>");
-            format!("{bos}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
-        }
-        ChatTemplateFamily::Phi3 => {
-            let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<s>");
-            format!("{bos}<|user|>\n{user_prompt}<|end|>\n<|assistant|>\n")
-        }
-        ChatTemplateFamily::Gemma => {
-            let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<bos>");
-            format!("{bos}<start_of_turn>user\n{user_prompt}<end_of_turn>\n<start_of_turn>model\n")
-        }
-        ChatTemplateFamily::Mistral => {
-            let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<s>");
-            format!("{bos}[INST] {user_prompt} [/INST]")
-        }
-        ChatTemplateFamily::DeepSeek => {
-            if trimmed.contains("<｜User｜>") {
-                let bos =
-                    resolve_template_bos_prefix(tokenizer, trimmed, "<｜begin▁of▁sentence｜>");
-                format!("{bos}<｜User｜>{user_prompt}<｜Assistant｜>")
-            } else {
-                let bos = resolve_template_bos_prefix(tokenizer, trimmed, "<|begin_of_sentence|>");
-                format!("{bos}<|User|>{user_prompt}<|Assistant|>")
-            }
-        }
-    }
+    format_single_turn_prompt_with_options(tokenizer, user_prompt, ChatTemplateOptions::default())
 }
 
 /// Discovers all deduplicated stop token IDs across GGUF metadata and chat-template EOT markers.
-///
-/// Covers `tokenizer.ggml.eos_token_id`, `tokenizer.ggml.eot_token_id`,
-/// `tokenizer.special_tokens().stop_tokens`, plus vocabulary lookups for `<|eot_id|>`,
-/// `<|im_end|>`, `<|end|>`, `<end_of_turn>`, `<｜end▁of▁sentence｜>`, `</s>`, and `<|endoftext|>`.
 #[must_use]
 pub fn discover_stop_token_ids(tokenizer: &GgufTokenizer) -> Vec<u32> {
     let mut ids = Vec::new();
@@ -283,8 +391,9 @@ fn find_next_chat_marker(tokenizer: &GgufTokenizer, text: &str) -> Option<(usize
 }
 
 /// Encodes `text` with UTF-8/byte fallback while matching special chat markers directly to their
-/// vocabulary IDs (even when stored as `UserDefined` or `Normal`) and coordinating `add_bos` so BOS
-/// (`<|begin_of_text|>`, `<bos>`, `<s>`, `<｜begin▁of▁sentence｜>`) appears at most once.
+/// vocabulary IDs (even when stored as `UserDefined` or `Normal`) and coordinating `add_bos` via
+/// [`GgufTokenizer::encode_formatted`] / [`deduplicate_leading_bos`] / [`GgufTokenizer::encode_without_bos`]
+/// so BOS appears at most once.
 ///
 /// # Errors
 ///
@@ -295,10 +404,28 @@ pub fn encode_formatted_prompt_utf8_safe(
     text: &str,
     coordinate_single_bos: bool,
 ) -> Result<Vec<u32>, K3Error> {
-    let mut out = Vec::new();
     let add_bos = tokenizer.special_tokens().add_bos_token;
     let bos_id = tokenizer.special_tokens().bos_token_id;
 
+    // Fast path via jero_tokenizer's native encode_formatted / encode_without_bos when no
+    // unmapped padding_token_id fallback or UserDefined marker scan is needed.
+    if coordinate_single_bos {
+        if let Ok(mut tokens) = tokenizer.encode_formatted(text) {
+            // Ensure all chat markers present in `text` were recognized as single tokens when
+            // stored as Normal/UserDefined without Control token_type.
+            if find_next_chat_marker(tokenizer, text).is_none() {
+                deduplicate_leading_bos(&mut tokens, bos_id);
+                return Ok(tokens);
+            }
+        }
+    } else if !add_bos
+        && let Ok(tokens) = tokenizer.encode_without_bos(text)
+        && find_next_chat_marker(tokenizer, text).is_none()
+    {
+        return Ok(tokens);
+    }
+
+    let mut out = Vec::new();
     let mut rest = text;
     if coordinate_single_bos
         && let Some((leading_str, leading_id)) = matching_leading_bos_prefix(tokenizer, rest)
@@ -326,13 +453,8 @@ pub fn encode_formatted_prompt_utf8_safe(
         }
     }
 
-    if coordinate_single_bos
-        && let Some(id) = bos_id
-        && out.len() >= 2
-        && out[0] == id
-        && out[1] == id
-    {
-        out.remove(0);
+    if coordinate_single_bos {
+        deduplicate_leading_bos(&mut out, bos_id);
     }
 
     Ok(out)
@@ -528,7 +650,7 @@ mod tests {
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
         );
 
-        // 3. Phi-3 / Phi-4 with UserDefined token_type=4
+        // 3. Phi-3 / Phi-3.5 with UserDefined token_type=4
         let mut phi_types = vec![1_i32; TEST_VOCAB.len()];
         phi_types[6] = 4;
         phi_types[7] = 4;
@@ -561,10 +683,15 @@ mod tests {
     }
 
     #[test]
-    fn test_detect_gemma_mistral_deepseek_custom_and_base_passthrough() {
+    #[allow(clippy::too_many_lines)]
+    fn test_detect_granite_phi4_bitnet_qwen3_gemma4_and_base_passthrough() {
         let types = default_test_types();
         assert_eq!(
             detect_chat_template_family("{{ bos_token }}<start_of_turn>user\n{{ m }}<end_of_turn>"),
+            ChatTemplateFamily::Gemma
+        );
+        assert_eq!(
+            detect_chat_template_family("{{ bos_token }}<|turn>user\n{{ m }}<turn|>"),
             ChatTemplateFamily::Gemma
         );
         assert_eq!(
@@ -575,6 +702,25 @@ mod tests {
             detect_chat_template_family("<｜begin▁of▁sentence｜><｜User｜>{{ m }}<｜Assistant｜>"),
             ChatTemplateFamily::DeepSeek
         );
+        assert_eq!(
+            detect_chat_template_family(
+                "<|start_of_role|>user<|end_of_role|>{{ m }}<|end_of_text|>"
+            ),
+            ChatTemplateFamily::Granite
+        );
+        assert_eq!(
+            detect_chat_template_family("<|im_start|>user<|im_sep|>{{ m }}<|im_end|>"),
+            ChatTemplateFamily::Phi4
+        );
+        assert_eq!(
+            detect_chat_template_family("<|begin_of_text|>User: {{ m }}<|eot_id|>Assistant:"),
+            ChatTemplateFamily::BitNet
+        );
+        assert_eq!(
+            detect_chat_template_family("<start_function_call>call:f{}"),
+            ChatTemplateFamily::FunctionGemma
+        );
+
         let custom_bytes = build_tokenizer_gguf(&TokGgufSpec {
             model_kind: "gpt2",
             vocab: TEST_VOCAB,
@@ -588,6 +734,68 @@ mod tests {
         let c_gguf = GgufFile::parse(&custom_bytes).expect("parse");
         let c_tok = GgufTokenizer::from_gguf(&c_gguf).expect("tok");
         assert_eq!(format_single_turn_prompt(&c_tok, "hi"), "Ask: hi\nAns:");
+
+        // Granite, Phi-4, BitNet, Qwen3 (enable_thinking=false), Gemma 4 formatting parity
+        let granite_bytes = build_tokenizer_gguf(&TokGgufSpec {
+            model_kind: "gpt2",
+            vocab: TEST_VOCAB,
+            token_types: &types,
+            bos_token: None,
+            eos_token: Some(5),
+            eot_token: None,
+            add_bos: Some(false),
+            chat_template: Some("<|start_of_role|>user<|end_of_role|>{{ m }}<|end_of_text|>"),
+        });
+        let g_tok = GgufTokenizer::from_gguf(&GgufFile::parse(&granite_bytes).expect("parse"))
+            .expect("tok");
+        assert_eq!(
+            format_single_turn_prompt(&g_tok, "hi"),
+            "<|start_of_role|>user<|end_of_role|>hi<|end_of_text|>\n<|start_of_role|>assistant<|end_of_role|>\n"
+        );
+
+        let phi4_bytes = build_tokenizer_gguf(&TokGgufSpec {
+            model_kind: "gpt2",
+            vocab: TEST_VOCAB,
+            token_types: &types,
+            bos_token: None,
+            eos_token: Some(5),
+            eot_token: None,
+            add_bos: Some(false),
+            chat_template: Some("<|im_start|>{{ m }}<|im_sep|>{{ c }}<|im_end|>"),
+        });
+        let p4_tok =
+            GgufTokenizer::from_gguf(&GgufFile::parse(&phi4_bytes).expect("parse")).expect("tok");
+        assert_eq!(
+            format_single_turn_prompt(&p4_tok, "hi"),
+            "<|im_start|>user<|im_sep|>hi<|im_end|><|im_start|>assistant<|im_sep|>"
+        );
+
+        let qwen3_bytes = build_tokenizer_gguf(&TokGgufSpec {
+            model_kind: "gpt2",
+            vocab: TEST_VOCAB,
+            token_types: &types,
+            bos_token: None,
+            eos_token: Some(5),
+            eot_token: None,
+            add_bos: Some(false),
+            chat_template: Some(
+                "{% if enable_thinking %}<think>{% endif %}<|im_start|>user\n{{ m }}<|im_end|>",
+            ),
+        });
+        let q3_tok =
+            GgufTokenizer::from_gguf(&GgufFile::parse(&qwen3_bytes).expect("parse")).expect("tok");
+        let no_think = format_single_turn_prompt_with_options(
+            &q3_tok,
+            "hi",
+            ChatTemplateOptions {
+                add_generation_prompt: true,
+                enable_thinking: Some(false),
+            },
+        );
+        assert_eq!(
+            no_think,
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
 
         let base_bytes = build_tokenizer_gguf(&TokGgufSpec {
             model_kind: "gpt2",

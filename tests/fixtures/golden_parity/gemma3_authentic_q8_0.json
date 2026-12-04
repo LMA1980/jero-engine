@@ -11,32 +11,32 @@
   ],
   "first_token_top_k": [
     {
-      "token_id": 15,
-      "logit": 9.247429
-    },
-    {
       "token_id": 8,
-      "logit": 7.627883
-    },
-    {
-      "token_id": 7,
-      "logit": 5.6013126
-    },
-    {
-      "token_id": 10,
-      "logit": 4.99647
-    },
-    {
-      "token_id": 12,
-      "logit": 4.5656395
-    },
-    {
-      "token_id": 9,
-      "logit": 4.525094
+      "logit": 4.4302735
     },
     {
       "token_id": 14,
-      "logit": 3.4617708
+      "logit": 3.9911118
+    },
+    {
+      "token_id": 9,
+      "logit": 3.556697
+    },
+    {
+      "token_id": 15,
+      "logit": 2.372632
+    },
+    {
+      "token_id": 7,
+      "logit": 2.3669975
+    },
+    {
+      "token_id": 10,
+      "logit": 1.4617062
+    },
+    {
+      "token_id": 12,
+      "logit": 0.7809098
     },
     {
       "token_id": 0,
@@ -60,26 +60,26 @@
     },
     {
       "token_id": 11,
-      "logit": -6.982295
+      "logit": -1.9540377
     },
     {
       "token_id": 6,
-      "logit": -8.648089
-    },
-    {
-      "token_id": 5,
-      "logit": -13.740013
+      "logit": -3.1254494
     },
     {
       "token_id": 13,
-      "logit": -14.75056
+      "logit": -7.0383587
+    },
+    {
+      "token_id": 5,
+      "logit": -7.9736843
     }
   ],
   "greedy_token_ids": [
+    8,
+    7,
     15,
-    15,
-    12,
-    7
+    9
   ],
-  "generated_text": "K3K3RVV\n"
+  "generated_text": " \nK3hello"
 }

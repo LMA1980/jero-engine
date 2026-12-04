@@ -897,7 +897,13 @@ fn test_tier3_combo_spin_large_repeat_json_export() {
 /// Pairwise verification of multi-threaded futex barrier.
 #[test]
 fn test_tier3_combo_futex_scaled_threads_json_export() {
+    use jero_engine::{CpuTopologyInspector, SystemCpuTopology, X100_CLUSTER_MASK};
+
     let fixture = TempModelFixture::new("t3_futex_4th");
+    let online_mask = SystemCpuTopology::new().online_cpu_mask().unwrap_or(1);
+    let x100_cores = (online_mask & X100_CLUSTER_MASK).count_ones() as usize;
+    let scaled_threads = x100_cores.clamp(1, 4);
+    let scaled_threads_arg = scaled_threads.to_string();
 
     let output = k3_diag_cmd()
         .arg("--model")
@@ -907,12 +913,12 @@ fn test_tier3_combo_futex_scaled_threads_json_export() {
         .arg("--repeat")
         .arg("3")
         .arg("--threads")
-        .arg("4")
+        .arg(&scaled_threads_arg)
         .arg("--max-tokens")
         .arg("3")
         .arg("--json")
         .output()
-        .expect("spawn k3-diag futex + 4 threads + json");
+        .expect("spawn k3-diag futex + scaled threads + json");
 
     assert!(
         output.status.success(),
@@ -926,7 +932,7 @@ fn test_tier3_combo_futex_scaled_threads_json_export() {
         .get("threads")
         .and_then(|v| v.as_f64())
         .expect("threads count");
-    assert_eq!(threads as usize, 4);
+    assert_eq!(threads as usize, scaled_threads);
 }
 
 /// T3.3: Combination — Rayon Work-Stealing + Cluster `x100` Preset + Stdout Table.

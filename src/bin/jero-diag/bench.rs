@@ -30,6 +30,27 @@ use crate::{DiagConfig, MetricStats, RunMetric, StatisticsSummary, is_abort_requ
 /// determinism check can be shown to catch a violation.
 pub const FAULT_ENV: &str = "K3_DIAG_INJECT_NONDETERMINISM";
 
+/// RAII guard applying `--ime on|off` to [`jero_kernels_rvv::set_ime_enabled`] and restoring
+/// the prior setting on drop.
+pub(crate) struct ImeOverrideGuard {
+    prev: bool,
+}
+
+impl ImeOverrideGuard {
+    pub(crate) fn apply(ime_flag: Option<bool>) -> Option<Self> {
+        let enabled = ime_flag?;
+        let prev = jero_kernels_rvv::is_ime_enabled();
+        jero_kernels_rvv::set_ime_enabled(enabled);
+        Some(Self { prev })
+    }
+}
+
+impl Drop for ImeOverrideGuard {
+    fn drop(&mut self) {
+        jero_kernels_rvv::set_ime_enabled(self.prev);
+    }
+}
+
 /// Default synthetic-matrix quantization summary string.
 pub const SYNTHETIC_QUANT_SUMMARY: &str = "synthetic-matrix (in-memory I8/F32)";
 
@@ -1105,9 +1126,10 @@ pub(crate) fn run_matrix_benchmark<W: Write>(
         ));
     }
 
+    let _ime_guard = ImeOverrideGuard::apply(config.ime);
     let prompt_text = config.prompt.as_deref().unwrap_or("hello world");
     let n_ctx = config.n_ctx.unwrap_or(64);
-    let profile = config.coord.unwrap_or(CoordinationProfile::Spin);
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
     let repeat = config.repeat.unwrap_or(1);
 
     // 1. Resolve placement; invalid cluster/split/mask combinations fail here.
@@ -1154,6 +1176,7 @@ pub(crate) fn run_matrix_benchmark<W: Write>(
     } else {
         MatKernel::Vector
     };
+    jero_kernels_rvv::set_ime_enabled(ime_on);
     let primary = run_synthetic_arm(
         config,
         &pool,
@@ -1166,7 +1189,8 @@ pub(crate) fn run_matrix_benchmark<W: Write>(
         fault,
     )?;
     let baseline = if ime_on {
-        Some(run_synthetic_arm(
+        jero_kernels_rvv::set_ime_enabled(false);
+        let res = run_synthetic_arm(
             config,
             &pool,
             &affinity,
@@ -1176,7 +1200,9 @@ pub(crate) fn run_matrix_benchmark<W: Write>(
             vocab,
             MatKernel::Vector,
             None,
-        )?)
+        );
+        jero_kernels_rvv::set_ime_enabled(ime_on);
+        Some(res?)
     } else {
         None
     };
@@ -1564,5 +1590,23 @@ mod tests {
         let row = PlacementPlan::row(0.5, 0.5);
         let row_engine = executed_phase_plan(&row, true, true);
         assert_eq!(expected_phase_masks(&row_engine), (0xFF00, 0xFF00));
+    }
+
+    #[test]
+    fn test_ime_override_guard_toggles_and_restores_global_ime_state() {
+        let baseline = jero_kernels_rvv::is_ime_enabled();
+        assert!(ImeOverrideGuard::apply(None).is_none());
+        assert_eq!(jero_kernels_rvv::is_ime_enabled(), baseline);
+
+        {
+            let _off_guard = ImeOverrideGuard::apply(Some(false));
+            assert!(!jero_kernels_rvv::is_ime_enabled());
+            {
+                let _on_guard = ImeOverrideGuard::apply(Some(true));
+                assert!(jero_kernels_rvv::is_ime_enabled());
+            }
+            assert!(!jero_kernels_rvv::is_ime_enabled());
+        }
+        assert_eq!(jero_kernels_rvv::is_ime_enabled(), baseline);
     }
 }
