@@ -720,6 +720,28 @@ impl SystemCpuTopology {
     }
 }
 
+fn process_sched_affinity_mask() -> Option<u64> {
+    #[cfg(all(target_os = "linux", not(miri)))]
+    {
+        // SAFETY: `cpu_set_t` is POD zero-initialized and passed to POSIX/glibc `sched_getaffinity`.
+        unsafe {
+            let mut cpuset: libc::cpu_set_t = std::mem::zeroed();
+            if libc::sched_getaffinity(0, size_of::<libc::cpu_set_t>(), &raw mut cpuset) == 0 {
+                let mut mask = 0_u64;
+                for cpu in 0..64 {
+                    if libc::CPU_ISSET(cpu, &cpuset) {
+                        mask |= 1_u64 << cpu;
+                    }
+                }
+                if mask != 0 {
+                    return Some(mask);
+                }
+            }
+        }
+    }
+    None
+}
+
 impl CpuTopologyInspector for SystemCpuTopology {
     fn online_cpu_mask(&self) -> Result<u64, K3Error> {
         if let Ok(override_str) = std::env::var("K3_CPU_ONLINE_MASK") {
@@ -739,10 +761,21 @@ impl CpuTopologyInspector for SystemCpuTopology {
             }
         }
 
+        let allowed_mask = process_sched_affinity_mask();
+        let intersect_allowed = |hardware_mask: u64| -> u64 {
+            if let Some(allowed) = allowed_mask {
+                let bounded = hardware_mask & allowed;
+                if bounded != 0 {
+                    return bounded;
+                }
+            }
+            hardware_mask
+        };
+
         if let Ok(content) = fs::read_to_string("/sys/devices/system/cpu/online") {
             let mask = parse_cpu_list_mask(&content)?;
             if mask != 0 {
-                return Ok(mask);
+                return Ok(intersect_allowed(mask));
             }
         }
 
@@ -756,10 +789,10 @@ impl CpuTopologyInspector for SystemCpuTopology {
             } else {
                 (1u64 << count) - 1
             };
-            return Ok(mask);
+            return Ok(intersect_allowed(mask));
         }
 
-        Ok(0xFFFF)
+        Ok(intersect_allowed(0xFFFF))
     }
 }
 
@@ -4577,6 +4610,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
+    #[allow(clippy::too_many_lines)]
     fn test_dedicated_threads_single_pool_no_extra_threads_and_disjoint_fanout() {
         use jero_core::{
             CoordinationProfile, GgufFile, QuantType, test_helpers::create_synthetic_gguf_v3,
@@ -4592,6 +4626,14 @@ mod tests {
             &[("output_norm.weight", QuantType::F32, &[16][..])],
         );
         let gguf = GgufFile::parse(&bytes).expect("parse gguf");
+        let online_mask = SystemCpuTopology::new().online_cpu_mask().unwrap_or(1);
+        let x100_online = (online_mask & X100_CLUSTER_MASK).count_ones() as usize;
+        if x100_online == 0 {
+            return;
+        }
+        let requested_threads = x100_online.clamp(1, 4);
+        let requested_mask = Some(online_mask & X100_CLUSTER_MASK);
+
         for profile in [
             CoordinationProfile::Spin,
             CoordinationProfile::Futex,
@@ -4601,12 +4643,12 @@ mod tests {
                 ClusterPhasePolicy::X100Only,
                 gguf.metadata(),
                 8,
-                None,
-                Some(4),
+                requested_mask,
+                Some(requested_threads),
                 profile,
             )
             .expect("create worker pool");
-            assert!(pool.thread_count() <= 4);
+            assert!(pool.thread_count() <= requested_threads);
 
             let seen_tids: Mutex<HashSet<thread::ThreadId>> = Mutex::new(HashSet::new());
             let record_tid = || {
