@@ -507,6 +507,11 @@ impl std::str::FromStr for ClusterPhasePolicy {
 /// (`IME`) matrix execution.
 #[must_use]
 pub fn has_a100_ime_for_mask(online_cpu_mask: u64) -> bool {
+    #[cfg(feature = "jero-kernels-rvv")]
+    if !jero_kernels_rvv::is_ime_enabled() {
+        return false;
+    }
+
     let a100_mask = online_cpu_mask & A100_CLUSTER_MASK;
     #[cfg(all(
         target_os = "linux",
@@ -548,7 +553,8 @@ pub fn select_phase_policy(
     prompt_tokens: usize,
     online_cpu_mask: u64,
 ) -> ClusterPhasePolicy {
-    select_phase_policy_for_arch(metadata.architecture(), prompt_tokens, online_cpu_mask)
+    let has_ime = has_a100_ime_for_mask(online_cpu_mask);
+    select_phase_policy_with_ime(metadata, prompt_tokens, online_cpu_mask, has_ime)
 }
 
 /// Selects the deterministic cluster phase scheduling policy for `metadata`, `prompt_tokens`,
@@ -560,6 +566,24 @@ pub fn select_phase_policy_with_ime(
     online_cpu_mask: u64,
     has_ime: bool,
 ) -> ClusterPhasePolicy {
+    let x100_present = (online_cpu_mask & X100_CLUSTER_MASK) != 0;
+    let mut has_2d_weight = false;
+    let mut has_quant_2d_weight = false;
+    for t in metadata.tensors() {
+        if t.shape().len() >= 2 {
+            has_2d_weight = true;
+            if !matches!(
+                t.quant(),
+                jero_core::QuantType::F32 | jero_core::QuantType::F16 | jero_core::QuantType::BF16
+            ) {
+                has_quant_2d_weight = true;
+                break;
+            }
+        }
+    }
+    if x100_present && has_2d_weight && !has_quant_2d_weight {
+        return ClusterPhasePolicy::X100Only;
+    }
     select_phase_policy_for_arch_with_ime(
         metadata.architecture(),
         prompt_tokens,
@@ -599,7 +623,27 @@ pub fn select_phase_policy_for_arch_with_ime(
     }
     if matches!(
         architecture,
-        "deberta-v3" | "shieldgemma" | "granite" | "llama-guard"
+        "deberta-v3"
+            | "shieldgemma"
+            | "granite"
+            | "llama-guard"
+            | "modernbert"
+            | "bert"
+            | "nomic-bert"
+            | "bge"
+            | "jina-bert"
+            | "cross-encoder"
+            | "reranker"
+            | "bge-reranker"
+            | "jina-reranker"
+            | "modernbert-reranker"
+            | "clip"
+            | "siglip"
+            | "whisper"
+            | "ttm"
+            | "ft-transformer"
+            | "tabpfn-v2"
+            | "decision-transformer"
     ) {
         return ClusterPhasePolicy::X100Only;
     }

@@ -1844,7 +1844,7 @@ impl RecipeRegistry {
     }
 
     #[cfg(feature = "jero-arch-ssm")]
-    fn hydrate_granite_recipe(params: &GgufHyperparams) -> Box<dyn ArchRecipe> {
+    fn hydrate_granite_recipe_inner(params: &GgufHyperparams) -> crate::ssm::GraniteRecipe {
         let mut recipe = crate::ssm::GraniteRecipe::new();
         if params.block_count > 0 {
             recipe.num_layers = params.block_count;
@@ -1884,7 +1884,12 @@ impl RecipeRegistry {
         if let Some(ls) = params.logit_scale {
             recipe.logit_scale = ls;
         }
-        Box::new(recipe)
+        recipe
+    }
+
+    #[cfg(feature = "jero-arch-ssm")]
+    fn hydrate_granite_recipe(params: &GgufHyperparams) -> Box<dyn ArchRecipe> {
+        Box::new(Self::hydrate_granite_recipe_inner(params))
     }
 
     #[cfg(feature = "jero-arch-qwen")]
@@ -1984,25 +1989,47 @@ impl RecipeRegistry {
 
     /// Instantiates a boxed [`ArchRecipe`] dynamically hydrated from a parsed [`GgufFile`].
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn instantiate_recipe_from_gguf(gguf: &GgufFile<'_>) -> Option<Box<dyn ArchRecipe>> {
         let params = GgufHyperparams::from_gguf(gguf);
         #[cfg(any(
+            feature = "jero-arch-llama",
             feature = "jero-arch-phi3",
             feature = "jero-arch-mistral",
+            feature = "jero-arch-bitnet",
+            feature = "jero-arch-dory",
             feature = "jero-arch-gemma",
+            feature = "jero-arch-encoder",
             feature = "jero-arch-machine",
             feature = "jero-arch-vision",
             feature = "jero-arch-whisper",
         ))]
         let arch = params.architecture.as_str();
 
+        #[cfg(feature = "jero-arch-llama")]
+        if matches!(arch, "llama" | "llama4")
+            && let Ok(recipe) = jero_arch_llama::LlamaRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
         #[cfg(feature = "jero-arch-phi3")]
         if (arch == "phi3" || arch == "phi4")
-            && (GgufHyperparams::lookup_arch_value(gguf, arch, "rope.scaling.short_factor")
-                .is_some()
-                || GgufHyperparams::lookup_arch_value(gguf, arch, "rope.scaling.long_factor")
-                    .is_some())
             && let Ok(recipe) = jero_arch_phi3::Phi3Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-bitnet")]
+        if matches!(arch, "bitnet" | "bitnet-b1.58" | "bitnet-25")
+            && let Ok(recipe) = jero_arch_bitnet::BitNetRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-dory")]
+        if arch == "dory"
+            && let Ok(recipe) = jero_arch_dory::DoryRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
         }
@@ -2021,6 +2048,16 @@ impl RecipeRegistry {
             return Some(Box::new(recipe));
         } else if arch == "gemma4"
             && let Ok(recipe) = crate::gemma::Gemma4Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-encoder")]
+        if matches!(
+            arch,
+            "cross-encoder" | "reranker" | "bge-reranker" | "jina-reranker" | "modernbert-reranker"
+        ) && let Some(recipe) =
+            crate::modernbert::CrossEncoderRerankRecipe::from_gguf(arch, gguf)
         {
             return Some(Box::new(recipe));
         }
@@ -2130,6 +2167,24 @@ impl RecipeRegistry {
         if arch == "whisper"
             && let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_safetensors(st)
         {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-encoder")]
+        if matches!(
+            arch,
+            "cross-encoder" | "reranker" | "bge-reranker" | "jina-reranker" | "modernbert-reranker"
+        ) && let Some(recipe) =
+            crate::modernbert::CrossEncoderRerankRecipe::from_safetensors(arch, st)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-ssm")]
+        if arch == "granite" {
+            let params = GgufHyperparams::from_metadata(st.metadata());
+            let mut recipe = Self::hydrate_granite_recipe_inner(&params);
+            recipe.rope_type = jero_kernels_rvv::RopeType::NeoX;
             return Some(Box::new(recipe));
         }
 

@@ -128,6 +128,8 @@ pub struct DiagConfig {
     pub raw_prompt: bool,
     /// Continue decoding past EOS/EOT stop tokens until `max_tokens` (`--ignore-eos`).
     pub ignore_eos: bool,
+    /// Candidate documents to cross-encoder rerank against `--prompt <query>` (`--rerank-docs`).
+    pub rerank_docs: Vec<String>,
 }
 
 impl DiagConfig {
@@ -136,11 +138,12 @@ impl DiagConfig {
     /// # Errors
     ///
     /// Returns a descriptive error message if arguments are malformed or missing values.
-    pub fn parse_args<I>(mut args: I) -> Result<Option<Self>, String>
+    pub fn parse_args<I>(args: I) -> Result<Option<Self>, String>
     where
         I: Iterator<Item = String>,
     {
         let mut config = Self::default();
+        let mut args = args.peekable();
 
         // Skip binary name if present
         let _ = args.next();
@@ -401,6 +404,20 @@ impl DiagConfig {
                 "--ignore-eos" => {
                     config.ignore_eos = true;
                 }
+                "--rerank-docs" => {
+                    let first = args.next().ok_or_else(|| {
+                        "--rerank-docs requires at least one document string".to_owned()
+                    })?;
+                    config.rerank_docs.push(first);
+                    while let Some(next_arg) = args.peek() {
+                        if next_arg.starts_with('-') {
+                            break;
+                        }
+                        if let Some(doc) = args.next() {
+                            config.rerank_docs.push(doc);
+                        }
+                    }
+                }
                 unknown => {
                     return Err(format!("unknown option '{unknown}'"));
                 }
@@ -622,6 +639,7 @@ fn print_usage() {
                --max-tokens <n>   Maximum generation tokens (default: 128 for diag, 16 for eval, 512 for --serve-openai)\n  \
                --raw-prompt       Bypass chat-template framing and tokenize prompt verbatim\n  \
                --ignore-eos       Continue generation until --max-tokens even when EOS/EOT tokens are emitted\n  \
+               --rerank-docs <d>  Rerank one or more documents against --prompt using cross-encoder pair scoring\n  \
                --coord <strategy> Multi-core coordination profile ('spin', 'futex', 'rayon')\n  \
                --repeat <n>       Repeat benchmark iterations (N >= 3) for jitter measurement\n  \
                --json             Emit structured machine-readable JSON report\n  \
@@ -676,11 +694,8 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     let n_ctx = config.n_ctx.unwrap_or(64);
     let repeat_count = config.repeat.unwrap_or(1);
     let ime_on = config.ime == Some(true);
-    let profile = config.coord.unwrap_or(if config.phase_policy.is_some() {
-        CoordinationProfile::Rayon
-    } else {
-        CoordinationProfile::Spin
-    });
+    let _ime_guard = bench::ImeOverrideGuard::apply(config.ime);
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
     let (
@@ -849,8 +864,8 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     };
 
     // 4. Multi-Run Execution Loop via SinglePromptEngine.
-    //    SinglePromptEngine/ArchRecipe do not expose an explicit IME kernel toggle,
-    //    so real GGUF runs record actual vmadot deltas and omit fabricated IME-off baselines.
+    //    `--ime on|off` is applied to `jero_kernels_rvv::set_ime_enabled` via `ImeOverrideGuard`;
+    //    real GGUF runs record actual vmadot deltas and omit fabricated IME-off baselines.
     let primary_kernel = if ime_on {
         MatKernel::Ime
     } else {
@@ -1091,14 +1106,11 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
     let prompt_text = config.prompt.as_deref().unwrap_or("hello world");
     let n_ctx = config.n_ctx.unwrap_or(64);
     let max_tokens = config.max_tokens.unwrap_or(128);
-    let profile = config.coord.unwrap_or(if config.phase_policy.is_some() {
-        CoordinationProfile::Rayon
-    } else {
-        CoordinationProfile::Spin
-    });
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
     let ime_on = config.ime == Some(true);
+    let _ime_guard = bench::ImeOverrideGuard::apply(config.ime);
     let (worker_pool, locked_weights, recipe, mut engine) = if let Some(policy) =
         config.phase_policy
     {
@@ -1225,8 +1237,214 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
     Ok(())
 }
 
+/// Ranked document entry emitted by `--rerank-docs`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankDocEntry {
+    pub index: usize,
+    pub score: f32,
+    pub raw_logit: f32,
+    pub token_count: usize,
+    pub segment_ids_used: bool,
+    pub document: String,
+}
+
+/// JSON report emitted by `--rerank-docs`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RerankDocsReport {
+    pub architecture: String,
+    pub query: String,
+    pub coordination_profile: String,
+    pub phase_policy: String,
+    pub results: Vec<RerankDocEntry>,
+}
+
+fn sigmoid_f32(x: f32) -> f32 {
+    if x >= 0.0 {
+        let z = (-x).exp();
+        1.0 / (1.0 + z)
+    } else {
+        let z = x.exp();
+        z / (1.0 + z)
+    }
+}
+
+/// Evaluates cross-encoder reranking relevance scores for `--prompt <query>` against every
+/// document provided via `--rerank-docs <doc>...`, using [`DiagTokenizer::encode_pair_ids`]
+/// so WordPiece/SentencePiece/BPE cross-encoders receive exact `[CLS] q [SEP] d [SEP]`
+/// framing and `token_type_ids` (`0`/`1`).
+pub fn run_rerank_docs_session<W: Write>(config: &DiagConfig, mut out: W) -> Result<(), K3Error> {
+    let model_path = config
+        .model_path
+        .as_deref()
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: "cli".to_owned(),
+            reason: "missing required --model <path>".to_owned(),
+        })?;
+    if config.rerank_docs.is_empty() {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "reranker".to_owned(),
+            reason: "--rerank-docs requires at least one document".to_owned(),
+        });
+    }
+    let query = config.prompt.as_deref().unwrap_or("hello world");
+    let n_ctx = config.n_ctx.unwrap_or(512);
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
+    let _ime_guard = bench::ImeOverrideGuard::apply(config.ime);
+
+    let inspector = SystemMemoryInspector::new();
+    let (locked_weights, recipe, _footprint) =
+        LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+    let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
+    let arch = recipe.architecture_id().to_owned();
+
+    let (worker_pool, effective_policy) = if let Some(policy) = config.phase_policy {
+        let pool = WorkerPool::for_phase_policy(
+            policy,
+            locked_weights.metadata(),
+            n_ctx.min(64),
+            config.core_mask,
+            config.threads,
+            profile,
+        )?;
+        let resolved = pool.phase_policy().unwrap_or(policy);
+        (pool, resolved)
+    } else {
+        let resolved_affinity = resolve_affinity_split(
+            config.cluster.as_deref(),
+            config.split.as_ref().map(SplitStrategy::as_str),
+            config.core_mask,
+            config.threads,
+        )?;
+        let pool = WorkerPool::with_coordination(resolved_affinity, profile)?;
+        let resolved = jero_engine::select_phase_policy_for_arch(
+            &arch,
+            n_ctx.min(64),
+            pool.affinity().effective_mask,
+        );
+        (pool, resolved)
+    };
+    worker_pool.verify_live_affinities()?;
+
+    let rerank_recipe = jero_engine::CrossEncoderRerankRecipe::from_metadata(
+        &arch,
+        Some(locked_weights.metadata()),
+    );
+    let num_labels = locked_weights
+        .metadata()
+        .tensors()
+        .iter()
+        .find(|t| {
+            t.name() == "classifier.weight"
+                || t.name() == "score.weight"
+                || t.name() == "classifier.out_proj.weight"
+                || t.name() == "head.weight"
+        })
+        .and_then(|t| t.shape().first().copied())
+        .filter(|&d| d > 0)
+        .unwrap_or_else(|| if arch.contains("deberta") { 2 } else { 1 });
+
+    let mut classify_engine = SinglePromptEngine::new().with_phase_policy(effective_policy);
+    let mut entries = Vec::with_capacity(config.rerank_docs.len());
+    for (index, doc) in config.rerank_docs.iter().enumerate() {
+        let (mut ids, mut type_ids) = tokenizer.encode_pair_ids(query, doc)?;
+        if ids.len() > n_ctx {
+            ids.truncate(n_ctx);
+            type_ids.truncate(n_ctx);
+        }
+        let token_count = ids.len();
+        let has_nonzero_segments = type_ids.iter().any(|&seg| seg != 0);
+
+        let (score, raw_logit) = worker_pool.install_for_phase(
+            jero_engine::EnginePhase::Prefill,
+            effective_policy,
+            || -> Result<(f32, f32), K3Error> {
+                if has_nonzero_segments
+                    && let Some(split_pos) = type_ids.iter().position(|&seg| seg != 0)
+                    && let Some(rr) = rerank_recipe.as_ref()
+                {
+                    let (q_part, d_part) = ids.split_at(split_pos);
+                    let score = rr.clone().with_special_tokens(None, None).rerank_pair(
+                        q_part,
+                        d_part,
+                        n_ctx,
+                        &locked_weights,
+                    )?;
+                    return Ok((score, score));
+                }
+
+                let (out_logits, _) = classify_engine.evaluate_classify(
+                    recipe.as_ref(),
+                    &locked_weights,
+                    &ids,
+                    n_ctx,
+                    num_labels,
+                )?;
+                let (score, raw) = match out_logits.as_slice() {
+                    [single] => (sigmoid_f32(*single), *single),
+                    [neg, pos, ..] => {
+                        let m = neg.max(*pos);
+                        let e_neg = (neg - m).exp();
+                        let e_pos = (pos - m).exp();
+                        (e_pos / (e_neg + e_pos), *pos - *neg)
+                    }
+                    [] => (0.0, 0.0),
+                };
+                Ok((score, raw))
+            },
+        )?;
+
+        entries.push(RerankDocEntry {
+            index,
+            score,
+            raw_logit,
+            token_count,
+            segment_ids_used: has_nonzero_segments,
+            document: doc.clone(),
+        });
+    }
+
+    entries.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.index.cmp(&b.index))
+    });
+    worker_pool.verify_live_affinities()?;
+
+    if config.json {
+        let report = RerankDocsReport {
+            architecture: arch,
+            query: query.to_owned(),
+            coordination_profile: profile.as_str().to_owned(),
+            phase_policy: effective_policy.as_str().to_owned(),
+            results: entries,
+        };
+        let json_str =
+            serde_json::to_string_pretty(&report).map_err(|e| K3Error::CapabilityMismatch {
+                architecture: "json".to_owned(),
+                reason: e.to_string(),
+            })?;
+        let _ = writeln!(out, "{json_str}");
+    } else {
+        for entry in &entries {
+            let _ = writeln!(
+                out,
+                "[doc {}] score={:.6} logit={:.6} tokens={} segments={} | {}",
+                entry.index,
+                entry.score,
+                entry.raw_logit,
+                entry.token_count,
+                entry.segment_ids_used,
+                entry.document
+            );
+        }
+    }
+    let _ = out.flush();
+    Ok(())
+}
+
 /// Executes diagnostic session dispatcher: routes to differential parity exporter if
 /// `--dump-parity` is specified, ephemeral OpenAI HTTP server if `--serve-openai` is specified,
+/// cross-encoder document reranking if `--rerank-docs` is specified,
 /// open-source capability benchmark if `--eval-suite` is specified, synthetic matrix calibration if
 /// `--synthetic-matrix` is specified, multi-run/placement GGUF benchmarking, or single-eval streaming.
 pub fn run_diagnostic_session<W: Write>(config: &DiagConfig, out: W) -> Result<(), K3Error> {
@@ -1235,6 +1453,8 @@ pub fn run_diagnostic_session<W: Write>(config: &DiagConfig, out: W) -> Result<(
         Ok(())
     } else if config.serve_openai.is_some() {
         serve::run_ephemeral_openai_server(config, out)
+    } else if !config.rerank_docs.is_empty() {
+        run_rerank_docs_session(config, out)
     } else if config.is_eval_benchmark() {
         eval::run_public_eval_benchmark(config, out)
     } else if config.is_matrix_benchmark() {
@@ -1464,6 +1684,7 @@ mod tests {
             dump_parity: None,
             raw_prompt: false,
             ignore_eos: false,
+            rerank_docs: Vec::new(),
         };
 
         let mut output_buf = Vec::new();
@@ -1517,6 +1738,7 @@ mod tests {
             dump_parity: None,
             raw_prompt: false,
             ignore_eos: false,
+            rerank_docs: Vec::new(),
         };
 
         let mut output_buf = Vec::new();

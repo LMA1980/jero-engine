@@ -39,14 +39,11 @@ pub fn run_parity_dump<W: Write>(
             reason: "missing required --dump-parity <path>".to_owned(),
         })?;
 
+    let _ime_guard = crate::bench::ImeOverrideGuard::apply(config.ime);
     let prompt_text = config.prompt.as_deref().unwrap_or("hello world");
     let n_ctx = config.n_ctx.unwrap_or(64);
     let max_tokens = config.max_tokens.unwrap_or(16);
-    let profile = config.coord.unwrap_or(if config.phase_policy.is_some() {
-        CoordinationProfile::Rayon
-    } else {
-        CoordinationProfile::Spin
-    });
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
     let (worker_pool, locked_weights, recipe, resolved_policy) =

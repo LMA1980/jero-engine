@@ -522,14 +522,8 @@ pub(crate) fn encode_chunk_without_bos(
     if chunk.is_empty() {
         return Ok(());
     }
-    match tokenizer.encode(chunk) {
-        Ok(mut sub) => {
-            if tokenizer.special_tokens().add_bos_token
-                && let Some(bos) = tokenizer.special_tokens().bos_token_id
-                && sub.first() == Some(&bos)
-            {
-                sub.remove(0);
-            }
+    match tokenizer.encode_without_bos(chunk) {
+        Ok(sub) => {
             out.extend_from_slice(&sub);
             return Ok(());
         }
@@ -633,7 +627,13 @@ fn longest_vocab_prefix_len(
 /// nor a fallback `padding_token_id`.
 pub fn encode_text_utf8_safe(tokenizer: &GgufTokenizer, text: &str) -> Result<Vec<u32>, K3Error> {
     match tokenizer.encode(text) {
-        Ok(tokens) => return Ok(tokens),
+        Ok(mut tokens) => {
+            jero_tokenizer::deduplicate_leading_bos(
+                &mut tokens,
+                tokenizer.special_tokens().bos_token_id,
+            );
+            return Ok(tokens);
+        }
         Err(K3Error::CapabilityMismatch { .. }) => {}
         Err(other) => return Err(other),
     }
@@ -647,6 +647,7 @@ pub fn encode_text_utf8_safe(tokenizer: &GgufTokenizer, text: &str) -> Result<Ve
 
     if text.is_ascii() {
         encode_chunk_without_bos(tokenizer, text, &mut out)?;
+        jero_tokenizer::deduplicate_leading_bos(&mut out, tokenizer.special_tokens().bos_token_id);
         return Ok(out);
     }
 
@@ -696,6 +697,7 @@ pub fn encode_text_utf8_safe(tokenizer: &GgufTokenizer, text: &str) -> Result<Ve
     }
 
     encode_chunk_without_bos(tokenizer, &text[run_start..], &mut out)?;
+    jero_tokenizer::deduplicate_leading_bos(&mut out, tokenizer.special_tokens().bos_token_id);
     Ok(out)
 }
 

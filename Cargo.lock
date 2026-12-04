@@ -17,10 +17,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "android_system_properties"
-version = "0.1.6"
+name = "aho-corasick"
+version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae221649c9976a6f6c56ae1facf410f3ddb33cc661c4b7b61020a912d4237fbc"
+checksum = "c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
+name = "android_system_properties"
+version = "0.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "204ddd8b860c1ff4b89d3cef1d23180caa4d0c34d34c9c2b009bc441ffb94d0f"
 dependencies = [
  "libc",
 ]
@@ -94,9 +103,9 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -376,16 +385,17 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-bitnet"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#60e054bcfe568acbbe3bb131e141aa23c9f543c2"
+source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#917e5a6cdbafba54e19c74b6123921b321cc3c76"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-dory"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#9af392137e5013e1ff5dbc8e144a5aa96ece4039"
+source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#e0b2a4fff7f08b94ba551cd63525e69c4b4b28db"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -395,16 +405,17 @@ dependencies = [
 [[package]]
 name = "jero-arch-encoder"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#fc5a10c4fded93a09dbb0e9451d269b62c296408"
+source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#b9e3d0b3b04fd31997ee084a79873c9f3324712e"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-gemma"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#3240c54ac7f449399a72035cc12b7209e3b2b18f"
+source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#856ecccbecfff6a55ef28ec65b06990067794fd2"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -414,7 +425,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-llama"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#4be4658794bf72604ad96b3619817934de1a2f97"
+source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#bbd70375df892740c46610b6e8c3cb7c12651111"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -424,16 +435,17 @@ dependencies = [
 [[package]]
 name = "jero-arch-machine"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#1f0dee9e76fbb47d1046a50bb98d3df6b21b981c"
+source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#9a1f2b1d4acc53b36eb6cc18a3b45ce3b1a6699d"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#77da6b0c5d11bd045fbf218d80b2ce1649f2ddea"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#ebee3badcdee4c9572910913479d77563a676e63"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -443,7 +455,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-phi3"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-phi3.git?branch=main#ab2122e66c1620d746bdd269d89dd76f6b1ac2e4"
+source = "git+https://github.com/LMA1980/jero-arch-phi3.git?branch=main#b8158cd21f20aba68d61ab7c73ebaed292681586"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -453,7 +465,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#e683e895a9ebf566af19269c4247d6d976e3fb4f"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#d0d51f2551999aa74abc4eadce83f4d05e80c1fa"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -463,7 +475,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-ssm"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#c01e56af6312313af55ce7b09450835248fbdfa3"
+source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#70e968f1528203e9a748aeca66c4050cc2884e8a"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -473,7 +485,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-synthetic"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-synthetic.git?branch=main#183c854e92217ff38f23154280c372ffa9695813"
+source = "git+https://github.com/LMA1980/jero-arch-synthetic.git?branch=main#6b8607858a8ec34bb539e6238eeceee7cf5d18d1"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -482,25 +494,27 @@ dependencies = [
 [[package]]
 name = "jero-arch-vision"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#929f624ae985bcdb117f10a7a421509cc9cdcf01"
+source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#1ea60935abc378d504be1883d125966ad0f8fe63"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-arch-whisper"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#0421980ba58a6cc5981dffde64503200d7dfaeec"
+source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#ec3e3d7aa5311d6273c49c21b0dea4024ffafe6e"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#34381851e9e8f3a328655ae30299cd28e1011acc"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#3c011e290000338e7a9e55cf04cf58ff5c902287"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -550,17 +564,21 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#d28aea39102c776d0deec4816fd991d303b5fa36"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#af13d6ac2b23b0a775bb2fee87bcd9a522fd1a2e"
 dependencies = [
  "jero-core",
+ "rayon",
 ]
 
 [[package]]
 name = "jero-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#c03fea579bea3a6008ae13e00f2926185124f5c5"
+source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#e69f12f693402b6a3b43ae95fc8ca025455afda9"
 dependencies = [
  "jero-core",
+ "regex",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -730,9 +748,9 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.18"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "proc-macro-crate"
@@ -787,6 +805,35 @@ dependencies = [
  "crossbeam-deque",
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "regex"
+version = "1.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-automata"
+version = "0.4.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "41d60ef07df457506a0a1a2073112eb4aae5733dbd2813c3da77d1b0fd441158"
+dependencies = [
+ "aho-corasick",
+ "memchr",
+ "regex-syntax",
+]
+
+[[package]]
+name = "regex-syntax"
+version = "0.8.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "rustversion"
@@ -980,6 +1027,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "tinyvec"
+version = "1.13.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
+
+[[package]]
 name = "tokio"
 version = "1.54.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1059,6 +1112,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.26"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "75cd3fb03d5288b3ba9a1ee103ac7e9cbb59f0b03d64f8ddfcc04dd42758a85d"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "unsafe-libyaml"
