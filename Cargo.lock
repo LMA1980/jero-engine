@@ -115,9 +115,9 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "cc"
-version = "1.12.0"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95e45cf2980b2d467be49a9ed942c9179b701063a7ca3d037de7ee9bd67f8d66"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
 dependencies = [
  "find-msvc-tools",
  "shlex",
@@ -246,9 +246,9 @@ dependencies = [
 
 [[package]]
 name = "find-msvc-tools"
-version = "0.1.16"
+version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e44f110d1777dc6559a51e7d45083945ded4f1bf3305494350f693b6d20b9c8"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fory"
@@ -385,7 +385,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-bitnet"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#917e5a6cdbafba54e19c74b6123921b321cc3c76"
+source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#16469cafd4ef92a0537183cf94285fbd71d73d1c"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-dory"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#e0b2a4fff7f08b94ba551cd63525e69c4b4b28db"
+source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#3dd3e1c8dac5026c9aa2821ca15eed6fbe94d573"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -415,7 +415,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-gemma"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#856ecccbecfff6a55ef28ec65b06990067794fd2"
+source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#3f9338cdb2ab14417bd5e0b55635aa5ed36e7896"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -445,7 +445,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#ebee3badcdee4c9572910913479d77563a676e63"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#2d02a52d5e5efc9c4e94ae57484f1bdc082c553b"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -465,7 +465,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#d0d51f2551999aa74abc4eadce83f4d05e80c1fa"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#251664a691976a544900ad95bb149c259274bbd8"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -475,7 +475,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-ssm"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#70e968f1528203e9a748aeca66c4050cc2884e8a"
+source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#801406bf2488723cd5770ee82c33918457f8feed"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -564,7 +564,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#af13d6ac2b23b0a775bb2fee87bcd9a522fd1a2e"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#8ce82cf54ecbd1fee90c4fc994f8b9e85803580d"
 dependencies = [
  "jero-core",
  "rayon",
@@ -573,7 +573,7 @@ dependencies = [
 [[package]]
 name = "jero-tokenizer"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#e69f12f693402b6a3b43ae95fc8ca025455afda9"
+source = "git+https://github.com/LMA1980/jero-tokenizer.git?branch=main#28bd6ef4c41c00e43d5e60025a65ee2deb0bbcd6"
 dependencies = [
  "jero-core",
  "regex",
