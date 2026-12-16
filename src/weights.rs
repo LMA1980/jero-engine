@@ -1069,16 +1069,26 @@ pub fn repack_tensor_parallel(
         | QuantType::TQ1_0
         | QuantType::TQ2_0
         | QuantType::I2_S => repack_block_scaled_parallel(view, rows, cols, worker_threads, pool),
-        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_1 | QuantType::MXFP4 => {
-            Err(K3Error::CapabilityMismatch {
-                architecture: view.quant().as_str().to_owned(),
-                reason: format!(
-                    "tensor '{}' quant {:?} does not support tiled repacking",
-                    view.name(),
-                    view.quant()
-                ),
-            })
-        }
+        QuantType::F32
+        | QuantType::F16
+        | QuantType::BF16
+        | QuantType::Q8_1
+        | QuantType::MXFP4
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => Err(K3Error::CapabilityMismatch {
+            architecture: view.quant().as_str().to_owned(),
+            reason: format!(
+                "tensor '{}' quant {:?} does not support tiled repacking",
+                view.name(),
+                view.quant()
+            ),
+        }),
     }
 }
 

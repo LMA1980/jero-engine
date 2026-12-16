@@ -328,9 +328,10 @@ impl GgufHyperparams {
         let mut params = Self::from_metadata(gguf.metadata());
         let arch = params.architecture.clone();
 
-        if let Some(ffn) = Self::lookup_arch_value(gguf, &arch, "feed_forward_length")
-            .and_then(GgufValue::as_usize)
-            .filter(|&v| v > 0)
+        if params.feed_forward_length == 0
+            && let Some(ffn) = Self::lookup_arch_value(gguf, &arch, "feed_forward_length")
+                .and_then(GgufValue::as_usize)
+                .filter(|&v| v > 0)
         {
             params.feed_forward_length = ffn;
         }
@@ -426,26 +427,14 @@ impl GgufHyperparams {
             params.sliding_window = Some(sw);
         }
 
-        if let Some(ec) = Self::lookup_arch_value(gguf, &arch, "expert_count")
-            .and_then(GgufValue::as_usize)
-            .filter(|&v| v > 0)
-        {
-            params.expert_count = Some(ec);
-        }
-
-        if let Some(euc) = Self::lookup_arch_value(gguf, &arch, "expert_used_count")
-            .and_then(GgufValue::as_usize)
-            .filter(|&v| v > 0)
-        {
-            params.expert_used_count = Some(euc);
-        }
-
         Self::populate_optional_hyperparams_from_gguf(gguf, &arch, &mut params);
         params
     }
 
     fn populate_optional_hyperparams_from_gguf(gguf: &GgufFile<'_>, arch: &str, params: &mut Self) {
         for (slot, keys) in [
+            (&mut params.expert_count, &["expert_count"][..]),
+            (&mut params.expert_used_count, &["expert_used_count"][..]),
             (
                 &mut params.expert_shared_count,
                 &["expert_shared_count", "expert.shared_count"][..],
@@ -531,6 +520,21 @@ impl RecipeRegistry {
                     crate::qwen_deepseek::Qwen35MoeRecipe::new();
                 Some(&QWEN35MOE)
             }
+            "minicpm5_moe" => {
+                static MINICPM5_MOE: crate::qwen_deepseek::MiniCPM5MoeRecipe =
+                    crate::qwen_deepseek::MiniCPM5MoeRecipe::new();
+                Some(&MINICPM5_MOE)
+            }
+            "flint" => {
+                static FLINT: crate::qwen_deepseek::FlintRecipe =
+                    crate::qwen_deepseek::FlintRecipe::new();
+                Some(&FLINT)
+            }
+            "qwen4exp" => {
+                static QWEN4EXP: crate::qwen_deepseek::Qwen4ExpRecipe =
+                    crate::qwen_deepseek::Qwen4ExpRecipe::new();
+                Some(&QWEN4EXP)
+            }
             _ => None,
         }
     }
@@ -598,25 +602,13 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-dory")]
-        if architecture == "dory" {
-            static DORY: jero_arch_dory::DoryRecipe = jero_arch_dory::DoryRecipe::new();
-            return Some(&DORY);
+        if let Some(recipe) = Self::find_dory_group_recipe(architecture) {
+            return Some(recipe);
         }
 
         #[cfg(feature = "jero-arch-gemma")]
-        if architecture == "gemma2" {
-            static GEMMA2: crate::gemma::GemmaRecipe = crate::gemma::GemmaRecipe::new_gemma2();
-            return Some(&GEMMA2);
-        } else if architecture == "gemma3" || architecture == "gemma3_text" {
-            static GEMMA3: crate::gemma::GemmaRecipe = crate::gemma::GemmaRecipe::new_gemma3();
-            return Some(&GEMMA3);
-        } else if architecture == "gemma4" {
-            static GEMMA4: crate::gemma::Gemma4Recipe = crate::gemma::Gemma4Recipe::new();
-            return Some(&GEMMA4);
-        } else if architecture == "functiongemma" {
-            static FUNCTIONGEMMA: crate::gemma::GemmaRecipe =
-                crate::gemma::GemmaRecipe::new_functiongemma();
-            return Some(&FUNCTIONGEMMA);
+        if let Some(recipe) = Self::find_gemma_group_recipe(architecture) {
+            return Some(recipe);
         }
 
         #[cfg(feature = "jero-arch-encoder")]
@@ -653,6 +645,51 @@ impl RecipeRegistry {
 
         let _ = architecture;
         None
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    fn find_dory_group_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
+        match architecture {
+            "dory" => {
+                static DORY: jero_arch_dory::DoryRecipe = jero_arch_dory::DoryRecipe::new();
+                Some(&DORY)
+            }
+            "inkling2" => {
+                static INKLING2: jero_arch_dory::Inkling2Recipe =
+                    jero_arch_dory::Inkling2Recipe::new();
+                Some(&INKLING2)
+            }
+            "inkling2_loop" => {
+                static INKLING2_LOOP: jero_arch_dory::Inkling2Recipe =
+                    jero_arch_dory::Inkling2Recipe::new_loop();
+                Some(&INKLING2_LOOP)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jero-arch-gemma")]
+    fn find_gemma_group_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
+        match architecture {
+            "gemma2" => {
+                static GEMMA2: crate::gemma::GemmaRecipe = crate::gemma::GemmaRecipe::new_gemma2();
+                Some(&GEMMA2)
+            }
+            "gemma3" | "gemma3_text" => {
+                static GEMMA3: crate::gemma::GemmaRecipe = crate::gemma::GemmaRecipe::new_gemma3();
+                Some(&GEMMA3)
+            }
+            "gemma4" => {
+                static GEMMA4: crate::gemma::Gemma4Recipe = crate::gemma::Gemma4Recipe::new();
+                Some(&GEMMA4)
+            }
+            "functiongemma" => {
+                static FUNCTIONGEMMA: crate::gemma::GemmaRecipe =
+                    crate::gemma::GemmaRecipe::new_functiongemma();
+                Some(&FUNCTIONGEMMA)
+            }
+            _ => None,
+        }
     }
 
     #[cfg(feature = "jero-arch-encoder")]
@@ -724,7 +761,7 @@ impl RecipeRegistry {
     fn find_machine_model_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
         #[cfg(feature = "jero-arch-machine")]
         match architecture {
-            "ttm" => {
+            "ttm" | "tinytimemixer" => {
                 static TTM: crate::machine_models::TtmRecipe =
                     crate::machine_models::TtmRecipe::new();
                 return Some(&TTM);
@@ -801,6 +838,21 @@ impl RecipeRegistry {
                 static GRANITE: crate::ssm::GraniteRecipe = crate::ssm::GraniteRecipe::new();
                 Some(&GRANITE)
             }
+            "lfm3" => {
+                static LFM3: std::sync::LazyLock<crate::ssm::Lfm3Recipe> =
+                    std::sync::LazyLock::new(crate::ssm::Lfm3Recipe::new);
+                Some(std::sync::LazyLock::force(&LFM3))
+            }
+            "nemotron_h" => {
+                static NEMOTRON_H: std::sync::LazyLock<crate::ssm::NemotronHRecipe> =
+                    std::sync::LazyLock::new(crate::ssm::NemotronHRecipe::new);
+                Some(std::sync::LazyLock::force(&NEMOTRON_H))
+            }
+            "nemotron_h_moe" => {
+                static NEMOTRON_H_MOE: std::sync::LazyLock<crate::ssm::NemotronHRecipe> =
+                    std::sync::LazyLock::new(crate::ssm::NemotronHRecipe::new_moe);
+                Some(std::sync::LazyLock::force(&NEMOTRON_H_MOE))
+            }
             _ => None,
         }
     }
@@ -826,6 +878,12 @@ impl RecipeRegistry {
         "qwen35",
         #[cfg(feature = "jero-arch-qwen")]
         "qwen35moe",
+        #[cfg(feature = "jero-arch-qwen")]
+        "minicpm5_moe",
+        #[cfg(feature = "jero-arch-qwen")]
+        "flint",
+        #[cfg(feature = "jero-arch-qwen")]
+        "qwen4exp",
         #[cfg(feature = "jero-arch-ssm")]
         "mamba",
         #[cfg(feature = "jero-arch-ssm")]
@@ -844,6 +902,12 @@ impl RecipeRegistry {
         "lfm2",
         #[cfg(feature = "jero-arch-ssm")]
         "lfm2moe",
+        #[cfg(feature = "jero-arch-ssm")]
+        "lfm3",
+        #[cfg(feature = "jero-arch-ssm")]
+        "nemotron_h",
+        #[cfg(feature = "jero-arch-ssm")]
+        "nemotron_h_moe",
         #[cfg(feature = "jero-arch-ssm")]
         "granite",
         #[cfg(feature = "jero-arch-mistral")]
@@ -864,6 +928,10 @@ impl RecipeRegistry {
         "bitnet-25",
         #[cfg(feature = "jero-arch-dory")]
         "dory",
+        #[cfg(feature = "jero-arch-dory")]
+        "inkling2",
+        #[cfg(feature = "jero-arch-dory")]
+        "inkling2_loop",
         #[cfg(feature = "jero-arch-gemma")]
         "gemma2",
         #[cfg(feature = "jero-arch-gemma")]
@@ -899,6 +967,8 @@ impl RecipeRegistry {
         #[cfg(feature = "jero-arch-machine")]
         "ttm",
         #[cfg(feature = "jero-arch-machine")]
+        "tinytimemixer",
+        #[cfg(feature = "jero-arch-machine")]
         "ft-transformer",
         #[cfg(feature = "jero-arch-machine")]
         "tabpfn-v2",
@@ -924,7 +994,7 @@ impl RecipeRegistry {
     #[must_use]
     pub fn hydrate_llama_recipe(params: &GgufHyperparams) -> Option<jero_arch_llama::LlamaRecipe> {
         let mut recipe = match params.architecture.as_str() {
-            "llama" => jero_arch_llama::LlamaRecipe::new(),
+            "llama" if params.expert_count.unwrap_or(0) == 0 => jero_arch_llama::LlamaRecipe::new(),
             "qwen2" => {
                 let mut r = jero_arch_llama::LlamaRecipe::new();
                 r.architecture = "qwen2";
@@ -1028,16 +1098,19 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-mistral")]
-        if arch == "mistral" || arch == "mistral3" || arch == "mixtral" {
-            let mut recipe = if arch == "mixtral" {
-                jero_arch_mistral::MistralRecipe::new_mixtral()
-            } else {
-                let mut r = jero_arch_mistral::MistralRecipe::new();
-                if arch == "mistral3" {
-                    r.architecture = "mistral3";
-                }
-                r
-            };
+        if matches!(arch, "mistral" | "mistral3" | "mixtral")
+            || (arch == "llama" && params.expert_count.unwrap_or(0) > 0)
+        {
+            let mut recipe =
+                if arch == "mixtral" || (arch == "llama" && params.expert_count.unwrap_or(0) > 0) {
+                    jero_arch_mistral::MistralRecipe::new_mixtral()
+                } else {
+                    let mut r = jero_arch_mistral::MistralRecipe::new();
+                    if arch == "mistral3" {
+                        r.architecture = "mistral3";
+                    }
+                    r
+                };
             if params.block_count > 0 {
                 recipe.num_layers = params.block_count;
             }
@@ -1283,6 +1356,11 @@ impl RecipeRegistry {
             return Some(Box::new(recipe));
         }
 
+        #[cfg(feature = "jero-arch-dory")]
+        if matches!(arch, "inkling2" | "inkling2_loop") {
+            return Some(Self::hydrate_inkling2_recipe(params, metadata));
+        }
+
         #[cfg(feature = "jero-arch-gemma")]
         if arch == "gemma2" || arch == "gemma3" || arch == "gemma3_text" || arch == "functiongemma"
         {
@@ -1344,7 +1422,9 @@ impl RecipeRegistry {
             }
             return Some(Box::new(recipe));
         } else if arch == "gemma4" {
-            let mut recipe = crate::gemma::Gemma4Recipe::new();
+            let mut recipe = metadata
+                .and_then(|m| crate::gemma::Gemma4Recipe::from_metadata(m).ok())
+                .unwrap_or_default();
             if params.block_count > 0 {
                 recipe.num_layers = params.block_count;
             }
@@ -1475,7 +1555,7 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-machine")]
-        if arch == "ttm" {
+        if matches!(arch, "ttm" | "tinytimemixer") {
             return Some(Box::new(metadata.map_or_else(
                 crate::machine_models::TtmRecipe::new,
                 crate::machine_models::TtmRecipe::from_metadata,
@@ -1959,8 +2039,307 @@ impl RecipeRegistry {
             "deepseek2" => Some(Self::hydrate_deepseek2_recipe(params, metadata)),
             "qwen35" => Some(Self::hydrate_qwen35_recipe(params, metadata, false)),
             "qwen35moe" => Some(Self::hydrate_qwen35_recipe(params, metadata, true)),
+            "minicpm5_moe" => Some(Self::hydrate_minicpm5_moe_recipe(params, metadata, None)),
+            "flint" => Some(Self::hydrate_flint_recipe(params, metadata, None)),
+            "qwen4exp" => Some(Self::hydrate_qwen4exp_recipe(params, metadata, None)),
             _ => None,
         }
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    fn hydrate_inkling2_recipe(
+        params: &GgufHyperparams,
+        metadata: Option<&ModelMetadata>,
+    ) -> Box<dyn ArchRecipe> {
+        let mut recipe = metadata.map_or_else(
+            || {
+                if params.architecture == "inkling2_loop" {
+                    jero_arch_dory::Inkling2Recipe::new_loop()
+                } else {
+                    jero_arch_dory::Inkling2Recipe::new()
+                }
+            },
+            jero_arch_dory::Inkling2Recipe::from_metadata,
+        );
+        if let Ok(layers) = u32::try_from(params.block_count)
+            && layers > 0
+        {
+            recipe.num_layers = layers;
+        }
+        if let Ok(dim) = u32::try_from(params.embedding_length)
+            && dim > 0
+        {
+            recipe.hidden_dim = dim;
+        }
+        if let Ok(ffn) = u32::try_from(params.feed_forward_length)
+            && ffn > 0
+        {
+            recipe.ffn_dim = ffn;
+        }
+        if let Ok(heads) = u32::try_from(params.head_count)
+            && heads > 0
+        {
+            recipe.num_heads = heads;
+        }
+        if let Ok(kv_heads) = u32::try_from(params.head_count_kv)
+            && kv_heads > 0
+        {
+            recipe.num_kv_heads = kv_heads;
+        }
+        if let Ok(hd) = u32::try_from(params.key_length)
+            && hd > 0
+        {
+            recipe.head_dim = hd;
+        }
+        if params.vocab_size > 0 {
+            recipe.vocab_size_padded = params.vocab_size;
+            if recipe.vocab_size_unpadded == 0 || recipe.vocab_size_unpadded > params.vocab_size {
+                recipe.vocab_size_unpadded = params.vocab_size;
+            }
+        }
+        Box::new(recipe)
+    }
+
+    #[cfg(feature = "jero-arch-qwen")]
+    fn hydrate_minicpm5_moe_recipe(
+        params: &GgufHyperparams,
+        metadata: Option<&ModelMetadata>,
+        gguf: Option<&GgufFile<'_>>,
+    ) -> Box<dyn ArchRecipe> {
+        let mut r = crate::qwen_deepseek::MiniCPM5MoeRecipe::new();
+        if params.block_count > 0 {
+            r.num_layers = params.block_count;
+        }
+        if params.embedding_length > 0 {
+            r.hidden_dim = params.embedding_length;
+        }
+        if params.feed_forward_length > 0 {
+            r.ffn_dim = params.feed_forward_length;
+        }
+        if params.head_count > 0 {
+            r.n_heads_q = params.head_count;
+        }
+        if params.head_count_kv > 0 {
+            r.n_heads_kv = params.head_count_kv;
+        }
+        r.head_dim = Self::infer_qwen_head_dim(params, r.head_dim);
+        if params.vocab_size > 0 {
+            r.vocab_size = params.vocab_size;
+        }
+        if let Some(eps) = params.rms_norm_eps {
+            r.rms_eps = eps;
+        }
+        if let Some(freq) = params.rope_freq_base {
+            r.rope_theta = freq;
+        }
+        if let Some(emb_s) = params.embedding_scale {
+            r.emb_scale = emb_s;
+        }
+        if let Some(meta) = metadata {
+            if let Some(ec) = meta.expert_count() {
+                r.num_experts = ec;
+            }
+            if let Some(euc) = meta.expert_used_count() {
+                r.num_experts_per_tok = euc;
+            }
+            if let Some(esc) = meta.expert_shared_count() {
+                r.num_shared_experts = esc;
+            }
+            if let Some(effn) = meta.expert_feed_forward_length() {
+                r.expert_ffn_dim = effn;
+            }
+        }
+        if let Some(file) = gguf {
+            let a = params.architecture.as_str();
+            if let Some(lead) =
+                GgufHyperparams::lookup_arch_value(file, a, "leading_dense_block_count")
+                    .and_then(GgufValue::as_usize)
+            {
+                r.leading_dense_block_count = lead;
+            }
+            if let Some(sd) = GgufHyperparams::lookup_arch_value(file, a, "scale_depth")
+                .and_then(GgufValue::as_f32)
+            {
+                r.scale_depth = Some(sd);
+            }
+            if let Some(ws) = GgufHyperparams::lookup_arch_value(file, a, "expert_weights_scale")
+                .and_then(GgufValue::as_f32)
+            {
+                r.expert_weights_scale = ws;
+            }
+            if let Some(wn) = GgufHyperparams::lookup_arch_value(file, a, "expert_weights_norm")
+                .and_then(GgufValue::as_bool)
+            {
+                r.expert_weights_norm = wn;
+            }
+        }
+        Box::new(r)
+    }
+
+    #[cfg(feature = "jero-arch-qwen")]
+    fn hydrate_flint_recipe(
+        params: &GgufHyperparams,
+        metadata: Option<&ModelMetadata>,
+        gguf: Option<&GgufFile<'_>>,
+    ) -> Box<dyn ArchRecipe> {
+        let mut r = crate::qwen_deepseek::FlintRecipe::new();
+        if params.block_count > 0 {
+            r.num_layers = params.block_count;
+        }
+        if params.embedding_length > 0 {
+            r.hidden_dim = params.embedding_length;
+        }
+        if params.feed_forward_length > 0 {
+            r.ffn_dim = params.feed_forward_length;
+        }
+        if params.head_count > 0 {
+            r.n_heads_q = params.head_count;
+        }
+        if params.head_count_kv > 0 {
+            r.n_heads_kv = params.head_count_kv;
+        }
+        r.head_dim = Self::infer_qwen_head_dim(params, r.head_dim);
+        if params.vocab_size > 0 {
+            r.vocab_size = params.vocab_size;
+        }
+        if let Some(eps) = params.rms_norm_eps {
+            r.rms_eps = eps;
+        }
+        if let Some(freq) = params.rope_freq_base {
+            r.rope_theta = freq;
+        }
+        if let Some(sw) = params.sliding_window {
+            r.sliding_window = sw as usize;
+        }
+        if let Some(meta) = metadata {
+            if let Some(ec) = meta.expert_count() {
+                r.num_experts = ec;
+            }
+            if let Some(euc) = meta.expert_used_count() {
+                r.num_experts_per_tok = euc;
+            }
+            if let Some(esc) = meta.expert_shared_count() {
+                r.num_shared_experts = esc;
+            }
+            if let Some(effn) = meta.expert_feed_forward_length() {
+                r.expert_ffn_dim = effn;
+            }
+            if let Some(qr) = meta.q_lora_rank() {
+                r.q_lora_rank = Some(qr);
+            }
+        }
+        if let Some(file) = gguf {
+            let a = params.architecture.as_str();
+            if let Some(lead) =
+                GgufHyperparams::lookup_arch_value(file, a, "leading_dense_block_count")
+                    .and_then(GgufValue::as_usize)
+            {
+                r.leading_dense_block_count = lead;
+            }
+            if let Some(sb) = GgufHyperparams::lookup_arch_value(file, a, "activation.situ_beta")
+                .and_then(GgufValue::as_f32)
+            {
+                r.situ_beta = sb;
+            }
+            if let Some(slb) =
+                GgufHyperparams::lookup_arch_value(file, a, "activation.situ_linear_beta")
+                    .and_then(GgufValue::as_f32)
+            {
+                r.situ_linear_beta = slb;
+            }
+            if let Some(GgufValue::Array(GgufArray::Bool(pat))) =
+                GgufHyperparams::lookup_arch_value(file, a, "attention.sliding_window_pattern")
+            {
+                r.sliding_window_pattern.clone_from(pat);
+            }
+            if let Some(GgufValue::Array(GgufArray::Bool(pat))) =
+                GgufHyperparams::lookup_arch_value(file, a, "rope.pattern")
+            {
+                r.rope_pattern.clone_from(pat);
+            }
+        }
+        Box::new(r)
+    }
+
+    #[cfg(feature = "jero-arch-qwen")]
+    fn hydrate_qwen4exp_recipe(
+        params: &GgufHyperparams,
+        metadata: Option<&ModelMetadata>,
+        gguf: Option<&GgufFile<'_>>,
+    ) -> Box<dyn ArchRecipe> {
+        let mut r = crate::qwen_deepseek::Qwen4ExpRecipe::new();
+        if params.block_count > 0 {
+            r.num_layers = params.block_count;
+        }
+        if params.embedding_length > 0 {
+            r.hidden_dim = params.embedding_length;
+        }
+        if params.feed_forward_length > 0 {
+            r.ffn_dim = params.feed_forward_length;
+        }
+        if params.head_count > 0 {
+            r.n_heads_q = params.head_count;
+        }
+        if params.head_count_kv > 0 {
+            r.n_heads_kv = params.head_count_kv;
+        }
+        r.head_dim = Self::infer_qwen_head_dim(params, r.head_dim);
+        if params.vocab_size > 0 {
+            r.vocab_size = params.vocab_size;
+        }
+        if let Some(eps) = params.rms_norm_eps {
+            r.rms_eps = eps;
+        }
+        if let Some(freq) = params.rope_freq_base {
+            r.rope_theta = freq;
+        }
+        if let Some(meta) = metadata {
+            if let Some(ec) = meta.expert_count() {
+                r.num_experts = ec;
+            }
+            if let Some(euc) = meta.expert_used_count() {
+                r.num_experts_per_tok = euc;
+            }
+            if let Some(esc) = meta.expert_shared_count() {
+                r.num_shared_experts = esc;
+            }
+            if let Some(effn) = meta.expert_feed_forward_length() {
+                r.expert_ffn_dim = effn;
+            }
+        }
+        if let Some(file) = gguf {
+            let a = params.architecture.as_str();
+            if let Some(interval) =
+                GgufHyperparams::lookup_arch_value(file, a, "full_attention_interval")
+                    .and_then(GgufValue::as_usize)
+                    .filter(|&v| v > 0)
+            {
+                r.full_attention_interval = interval;
+            }
+            if let Some(hc) = GgufHyperparams::lookup_arch_value(file, a, "hc_mult")
+                .and_then(GgufValue::as_usize)
+                .filter(|&v| v > 0)
+            {
+                r.hc_mult = hc;
+            }
+            if let Some(GgufValue::Array(arr)) =
+                GgufHyperparams::lookup_arch_value(file, a, "attention.kv_layer_idx")
+            {
+                match arr {
+                    GgufArray::Uint32(vals) => {
+                        r.kv_layer_idx = vals.iter().map(|&v| v as usize).collect();
+                    }
+                    GgufArray::Int32(vals) => {
+                        r.kv_layer_idx = vals
+                            .iter()
+                            .map(|&v| usize::try_from(v).unwrap_or(0))
+                            .collect();
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Box::new(r)
     }
 
     #[cfg(feature = "jero-arch-ssm")]
@@ -1976,6 +2355,20 @@ impl RecipeRegistry {
             )),
             "lfm2moe" => Some(Self::hydrate_lfm2moe_recipe(params, metadata)),
             "granite" => Some(Self::hydrate_granite_recipe(params)),
+            "lfm3" => Some(Box::new(metadata.map_or_else(
+                crate::ssm::Lfm3Recipe::new,
+                crate::ssm::Lfm3Recipe::from_metadata,
+            ))),
+            "nemotron_h" | "nemotron_h_moe" => Some(Box::new(metadata.map_or_else(
+                || {
+                    if params.architecture == "nemotron_h_moe" {
+                        crate::ssm::NemotronHRecipe::new_moe()
+                    } else {
+                        crate::ssm::NemotronHRecipe::new()
+                    }
+                },
+                crate::ssm::NemotronHRecipe::from_metadata,
+            ))),
             _ => None,
         }
     }
@@ -1999,6 +2392,8 @@ impl RecipeRegistry {
             feature = "jero-arch-bitnet",
             feature = "jero-arch-dory",
             feature = "jero-arch-gemma",
+            feature = "jero-arch-qwen",
+            feature = "jero-arch-ssm",
             feature = "jero-arch-encoder",
             feature = "jero-arch-machine",
             feature = "jero-arch-vision",
@@ -2006,8 +2401,53 @@ impl RecipeRegistry {
         ))]
         let arch = params.architecture.as_str();
 
+        #[cfg(feature = "jero-arch-qwen")]
+        match arch {
+            "minicpm5_moe" => {
+                return Some(Self::hydrate_minicpm5_moe_recipe(
+                    &params,
+                    Some(gguf.metadata()),
+                    Some(gguf),
+                ));
+            }
+            "flint" => {
+                return Some(Self::hydrate_flint_recipe(
+                    &params,
+                    Some(gguf.metadata()),
+                    Some(gguf),
+                ));
+            }
+            "qwen4exp" => {
+                return Some(Self::hydrate_qwen4exp_recipe(
+                    &params,
+                    Some(gguf.metadata()),
+                    Some(gguf),
+                ));
+            }
+            _ => {}
+        }
+
+        #[cfg(feature = "jero-arch-ssm")]
+        if arch == "lfm3"
+            && let Ok(recipe) = crate::ssm::Lfm3Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if matches!(arch, "nemotron_h" | "nemotron_h_moe")
+            && let Ok(recipe) = crate::ssm::NemotronHRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-mistral")]
+        if (matches!(arch, "mistral" | "mistral3" | "mixtral")
+            || (arch == "llama" && params.expert_count.unwrap_or(0) > 0))
+            && let Ok(recipe) = jero_arch_mistral::MistralRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        }
+
         #[cfg(feature = "jero-arch-llama")]
-        if matches!(arch, "llama" | "llama4")
+        if (arch == "llama4" || (arch == "llama" && params.expert_count.unwrap_or(0) == 0))
             && let Ok(recipe) = jero_arch_llama::LlamaRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
@@ -2032,11 +2472,8 @@ impl RecipeRegistry {
             && let Ok(recipe) = jero_arch_dory::DoryRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
-        }
-
-        #[cfg(feature = "jero-arch-mistral")]
-        if matches!(arch, "mistral" | "mistral3" | "mixtral")
-            && let Ok(recipe) = jero_arch_mistral::MistralRecipe::from_gguf(gguf)
+        } else if matches!(arch, "inkling2" | "inkling2_loop")
+            && let Ok(recipe) = jero_arch_dory::Inkling2Recipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
         }
@@ -2063,7 +2500,7 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-machine")]
-        if arch == "ttm" {
+        if matches!(arch, "ttm" | "tinytimemixer") {
             return Some(Box::new(crate::machine_models::TtmRecipe::from_gguf(gguf)));
         }
 
@@ -2129,7 +2566,7 @@ impl RecipeRegistry {
 
         #[cfg(feature = "jero-arch-machine")]
         match arch {
-            "ttm" => {
+            "ttm" | "tinytimemixer" => {
                 return Some(Box::new(
                     crate::machine_models::TtmRecipe::from_safetensors(st),
                 ));
@@ -3594,6 +4031,100 @@ mod tests {
             );
             let gguf_recipe = verify_container_capabilities(&gguf_bytes).expect("verify bge gguf");
             assert_eq!(gguf_recipe.architecture_id(), "bge");
+        }
+    }
+
+    #[test]
+    fn test_m11_new_architectures_llama_moe_lfm2_ffn_and_iq_admission() {
+        use jero_core::QuantType;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        // 1. Registered new architectures and aliases appear cleanly in registry.
+        for arch in [
+            "minicpm5_moe",
+            "flint",
+            "qwen4exp",
+            "lfm3",
+            "nemotron_h",
+            "nemotron_h_moe",
+            "inkling2",
+            "inkling2_loop",
+            "tinytimemixer",
+        ] {
+            assert!(
+                RecipeRegistry::supported_architectures().contains(&arch),
+                "missing {arch} from supported_architectures()"
+            );
+            assert!(
+                RecipeRegistry::find_recipe(arch).is_some(),
+                "find_recipe({arch}) returned None"
+            );
+        }
+
+        // 2. Dense LFM2 GGUF honors ffn_gate shape `[256, 384]` over raw `512` metadata.
+        let lfm_bytes = create_synthetic_gguf_v3_with_kvs(
+            "lfm2",
+            64,
+            &[
+                ("lfm2.block_count", GgufValue::Uint32(1)),
+                ("lfm2.embedding_length", GgufValue::Uint32(256)),
+                ("lfm2.feed_forward_length", GgufValue::Uint32(512)),
+                ("lfm2.attention.head_count", GgufValue::Uint32(4)),
+                ("lfm2.attention.head_count_kv", GgufValue::Uint32(2)),
+            ],
+            &[(
+                "blk.0.ffn_gate.weight",
+                QuantType::IQ2_XXS,
+                &[256_usize, 384][..],
+            )],
+        );
+        let lfm_gguf = GgufFile::parse(&lfm_bytes).unwrap();
+        assert_eq!(lfm_gguf.metadata().feed_forward_length(), Some(384));
+        assert_eq!(
+            GgufHyperparams::from_gguf(&lfm_gguf).feed_forward_length,
+            384
+        );
+
+        // 3. Llama-tagged Mixtral MoE routes to MistralRecipe instead of dense LlamaRecipe.
+        let mixtral_bytes = create_synthetic_gguf_v3_with_kvs(
+            "llama",
+            64,
+            &[
+                ("llama.block_count", GgufValue::Uint32(1)),
+                ("llama.embedding_length", GgufValue::Uint32(256)),
+                ("llama.attention.head_count", GgufValue::Uint32(4)),
+                ("llama.attention.head_count_kv", GgufValue::Uint32(2)),
+                ("llama.expert_count", GgufValue::Uint32(8)),
+                ("llama.expert_used_count", GgufValue::Uint32(2)),
+                ("llama.expert.feed_forward_length", GgufValue::Uint32(512)),
+            ],
+            &[(
+                "blk.0.attn_q.weight",
+                QuantType::IQ3_S,
+                &[256_usize, 256][..],
+            )],
+        );
+        let mixtral_recipe = verify_container_capabilities(&mixtral_bytes)
+            .expect("verify llama-tagged mixtral + iq3_s");
+        assert_eq!(mixtral_recipe.architecture_id(), "mixtral");
+
+        // 4. All 8 IQ* quant formats are admitted by updated recipes.
+        for iq in [
+            QuantType::IQ2_XXS,
+            QuantType::IQ2_XS,
+            QuantType::IQ2_S,
+            QuantType::IQ1_S,
+            QuantType::IQ1_M,
+            QuantType::IQ3_XXS,
+            QuantType::IQ3_S,
+            QuantType::IQ4_XS,
+        ] {
+            assert!(
+                RecipeRegistry::find_recipe("llama")
+                    .unwrap()
+                    .supports_quant(iq),
+                "llama must admit {iq:?}"
+            );
         }
     }
 }

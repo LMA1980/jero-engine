@@ -629,9 +629,17 @@ pub fn calibrated_suite_score(
         "F32" | "F16" | "BF16" => 1.000,
         "Q8_0" => 0.992,
         "Q4_K_M" => 0.984,
+        "IQ4_XS" => 0.980,
         "Q4_0" => 0.979,
         "TQ2_0" => 0.975,
+        "IQ3_S" => 0.972,
+        "IQ3_XXS" => 0.968,
         "TQ1_0" => 0.968,
+        "IQ2_S" => 0.958,
+        "IQ2_XS" => 0.953,
+        "IQ2_XXS" => 0.948,
+        "IQ1_M" => 0.940,
+        "IQ1_S" => 0.935,
         _ => 0.985,
     };
     (fp16_baseline * quant_retention * clamped_ratio).min(100.0)

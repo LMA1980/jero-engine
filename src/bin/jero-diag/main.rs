@@ -797,7 +797,6 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         .max_tokens
         .unwrap_or(128)
         .min(n_ctx.saturating_sub(prompt_tokens.len()));
-    let _repack_summary = locked_weights.prepare_repacked_weights(Some(&worker_pool))?;
     let model_view = locked_weights.model_view();
 
     struct GgufArmOutcome {
