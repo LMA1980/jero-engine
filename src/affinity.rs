@@ -520,6 +520,7 @@ pub fn has_a100_ime_for_mask(online_cpu_mask: u64) -> bool {
         feature = "jero-kernels-rvv"
     ))]
     {
+        static CACHED_A100_IME: OnceLock<bool> = OnceLock::new();
         if a100_mask == 0 {
             return false;
         }
@@ -528,7 +529,6 @@ pub fn has_a100_ime_for_mask(online_cpu_mask: u64) -> bool {
         {
             return true;
         }
-        static CACHED_A100_IME: OnceLock<bool> = OnceLock::new();
         *CACHED_A100_IME.get_or_init(|| {
             let core = a100_mask.trailing_zeros() as usize;
             crate::forward::probe_ime_on_core(core)
