@@ -1686,6 +1686,9 @@ impl RecipeRegistry {
             if let Some(esc) = meta.expert_shared_count() {
                 recipe.num_shared_experts = esc;
             }
+            if let Some(eff) = meta.expert_feed_forward_length() {
+                recipe.expert_ffn_dim = eff;
+            }
         }
         Box::new(recipe)
     }
@@ -2748,8 +2751,9 @@ fn validate_hyperparams_invariants(
     metadata: &ModelMetadata,
 ) -> Result<(), K3Error> {
     let arch = params.architecture.as_str();
+    let allows_nope_zero = matches!(arch, "inkling2" | "inkling2_loop");
     if let Some(rd) = params.rope_dim_count {
-        if rd == 0 || rd % 2 != 0 {
+        if (!allows_nope_zero && rd == 0) || rd % 2 != 0 {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
                 reason: format!(
@@ -4126,5 +4130,55 @@ mod tests {
                 "llama must admit {iq:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_m11_inkling2_nope_and_deepseek2_ffn_hydration() {
+        use jero_core::QuantType;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        // Inkling2-loop permits rope.dimension_count == 0 (relative attention bias NoPE).
+        let inkling_nope_bytes = create_synthetic_gguf_v3_with_kvs(
+            "inkling2_loop",
+            64,
+            &[
+                ("inkling2_loop.block_count", GgufValue::Uint32(4)),
+                ("inkling2_loop.embedding_length", GgufValue::Uint32(256)),
+                ("inkling2_loop.attention.head_count", GgufValue::Uint32(4)),
+                (
+                    "inkling2_loop.attention.head_count_kv",
+                    GgufValue::Uint32(2),
+                ),
+                ("inkling2_loop.rope.dimension_count", GgufValue::Uint32(0)),
+            ],
+            &[],
+        );
+        let inkling_recipe = verify_container_capabilities(&inkling_nope_bytes)
+            .expect("inkling2_loop with rope.dimension_count=0 must validate");
+        assert_eq!(inkling_recipe.architecture_id(), "inkling2_loop");
+
+        // 6. DeepSeek2 hydrates expert_ffn_dim from expert_feed_forward_length metadata.
+        let ds2_bytes = create_synthetic_gguf_v3_with_kvs(
+            "deepseek2",
+            64,
+            &[
+                ("deepseek2.block_count", GgufValue::Uint32(27)),
+                ("deepseek2.embedding_length", GgufValue::Uint32(2048)),
+                ("deepseek2.feed_forward_length", GgufValue::Uint32(10944)),
+                (
+                    "deepseek2.expert_feed_forward_length",
+                    GgufValue::Uint32(1408),
+                ),
+                ("deepseek2.attention.head_count", GgufValue::Uint32(16)),
+                ("deepseek2.attention.kv_lora_rank", GgufValue::Uint32(512)),
+                ("deepseek2.attention.key_length", GgufValue::Uint32(192)),
+                ("deepseek2.attention.value_length", GgufValue::Uint32(128)),
+                ("deepseek2.rope.dimension_count", GgufValue::Uint32(64)),
+            ],
+            &[("blk.0.attn_kv_b.weight", QuantType::F32, &[512, 4096])],
+        );
+        let ds2_recipe = verify_container_capabilities(&ds2_bytes)
+            .expect("deepseek2 combined key_length + expert_feed_forward_length must validate");
+        assert_eq!(ds2_recipe.architecture_id(), "deepseek2");
     }
 }
