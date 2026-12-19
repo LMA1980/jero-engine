@@ -33,7 +33,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use jero_core::{CoordinationProfile, K3Error, ModelIdentity, QuantizationInfo};
 use jero_engine::affinity::{SplitStrategy, resolve_affinity_split, resolve_phase_policy};
 use jero_engine::forward::MatKernel;
-use jero_engine::memory::calculate_footprint;
 use jero_engine::{
     A100_CLUSTER_MASK, ClusterPhasePolicy, LockedModelWeights, SinglePromptEngine,
     SingleSlotKvArena, StreamAction, SystemMemoryInspector, WorkerPool, X100_CLUSTER_MASK,
@@ -702,49 +701,61 @@ fn run_non_causal_arm(
     recipe: &dyn jero_core::ArchRecipe,
     model_view: &impl jero_core::ModelWeights,
     metadata: &jero_core::ModelMetadata,
+    sidecar_config_json: Option<&str>,
     prompt_tokens: &[u32],
     n_ctx: usize,
     repeat_count: usize,
 ) -> Result<BenchArmOutcome, K3Error> {
-    let arch = metadata.architecture().to_ascii_lowercase();
-    let (seq_tokens, feature_buf, feature_dims, out_len) =
-        if arch == "ttm" || arch == "tinytimemixer" {
-            let ctx_len = metadata.context_length().clamp(1, 512);
-            let num_channels = metadata.embedding_dim().clamp(1, 16);
-            let forecast_len = 96_usize;
-            let feats: Vec<f32> = (0..(ctx_len * num_channels))
-                .map(|i| ((i % 64) as f32) * 0.015_625)
-                .collect();
-            (
-                vec![0_u32; 1],
-                Some(feats),
-                Some((ctx_len, num_channels)),
-                (forecast_len * num_channels).max(1),
-            )
-        } else if arch.starts_with("tabpfn") {
-            let num_features = metadata
-                .find_tensor("encoder.weight")
-                .map_or(4, |t| t.shape().first().copied().unwrap_or(4))
-                .clamp(1, 64);
-            let n_samples = 8_usize;
-            let feats: Vec<f32> = (0..(n_samples * num_features))
-                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1)
-                .collect();
-            let labels: Vec<u32> = (0..n_samples).map(|i| (i % 2) as u32).collect();
-            (labels, Some(feats), Some((n_samples, num_features)), 2)
+    let arch = recipe.architecture_id().to_ascii_lowercase();
+    let (seq_tokens, feature_buf, feature_dims, out_len) = if arch == "ttm"
+        || arch == "tinytimemixer"
+    {
+        let sidecar_ctx = sidecar_config_json
+            .and_then(|c| jero_engine::capability::extract_sidecar_usize(c, "context_length"));
+        let sidecar_ch = sidecar_config_json.and_then(|c| {
+            jero_engine::capability::extract_sidecar_usize(c, "num_input_channels")
+                .or_else(|| jero_engine::capability::extract_sidecar_usize(c, "num_channels"))
+        });
+        let sidecar_pred = sidecar_config_json.and_then(|c| {
+            jero_engine::capability::extract_sidecar_usize(c, "prediction_length")
+                .or_else(|| jero_engine::capability::extract_sidecar_usize(c, "forecast_length"))
+        });
+        let ctx_len = sidecar_ctx.unwrap_or_else(|| metadata.context_length().clamp(1, 512));
+        let num_channels = sidecar_ch.unwrap_or_else(|| metadata.embedding_dim().clamp(1, 16));
+        let forecast_len = sidecar_pred.unwrap_or(96);
+        let feats: Vec<f32> = (0..(ctx_len * num_channels))
+            .map(|i| ((i % 64) as f32) * 0.015_625)
+            .collect();
+        (
+            vec![0_u32; 1],
+            Some(feats),
+            Some((ctx_len, num_channels)),
+            (forecast_len * num_channels).max(1),
+        )
+    } else if arch.starts_with("tabpfn") {
+        let num_features = metadata
+            .find_tensor("encoder.weight")
+            .map_or(4, |t| t.shape().first().copied().unwrap_or(4))
+            .clamp(1, 64);
+        let n_samples = 8_usize;
+        let feats: Vec<f32> = (0..(n_samples * num_features))
+            .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let labels: Vec<u32> = (0..n_samples).map(|i| (i % 2) as u32).collect();
+        (labels, Some(feats), Some((n_samples, num_features)), 2)
+    } else {
+        let non_empty = if prompt_tokens.is_empty() {
+            vec![1_u32]
         } else {
-            let non_empty = if prompt_tokens.is_empty() {
-                vec![1_u32]
-            } else {
-                prompt_tokens.to_vec()
-            };
-            let num_labels = metadata
-                .find_tensor("classifier.weight")
-                .and_then(|t| t.shape().get(1).copied())
-                .unwrap_or(2)
-                .max(1);
-            (non_empty, None, None, num_labels)
+            prompt_tokens.to_vec()
         };
+        let num_labels = metadata
+            .find_tensor("classifier.weight")
+            .and_then(|t| t.shape().get(1).copied())
+            .unwrap_or(2)
+            .max(1);
+        (non_empty, None, None, num_labels)
+    };
 
     let mut samples = Vec::with_capacity(repeat_count);
     #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
@@ -838,6 +849,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
+    let is_numerical_no_tok = |arch_id: &str| {
+        let lower = arch_id.to_ascii_lowercase();
+        lower == "ttm" || lower == "tinytimemixer" || lower.starts_with("tabpfn")
+    };
     let (
         worker_pool,
         affinity,
@@ -845,6 +860,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         before,
         locked_weights,
         recipe,
+        footprint,
         tokenizer,
         prompt_tokens,
         effective_core_mask,
@@ -853,11 +869,16 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         mut engine,
     ) = if let Some(policy) = config.phase_policy {
         let load_start = std::time::Instant::now();
-        let (locked_weights, recipe, _footprint) =
+        let (locked_weights, recipe, footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
-        let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
-        let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
+        let (tokenizer, prompt_tokens) = if is_numerical_no_tok(recipe.architecture_id()) {
+            (None, vec![0_u32])
+        } else {
+            let tok = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
+            let pts = tok.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
+            (Some(tok), pts)
+        };
         let worker_pool = WorkerPool::for_phase_policy(
             policy,
             locked_weights.metadata(),
@@ -872,10 +893,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         let effective_core_mask = format!("0x{:04X}", affinity.effective_mask);
         let thread_count = worker_pool.thread_count();
         let resolved_policy = worker_pool.phase_policy().unwrap_or(policy);
-        let gen_config = tokenizer.generation_config(config.ignore_eos);
-        let engine = SinglePromptEngine::new()
-            .with_phase_policy(resolved_policy)
-            .with_generation_config(gen_config);
+        let mut engine = SinglePromptEngine::new().with_phase_policy(resolved_policy);
+        if let Some(tok) = tokenizer.as_ref() {
+            engine = engine.with_generation_config(tok.generation_config(config.ignore_eos));
+        }
         (
             worker_pool,
             affinity,
@@ -883,6 +904,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             before,
             locked_weights,
             recipe,
+            footprint,
             tokenizer,
             prompt_tokens,
             effective_core_mask,
@@ -908,20 +930,28 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
 
         // 2. Open model with flock(LOCK_SH), container parse, capability filter, pre-flight RAM admission, and mlock
         let load_start = std::time::Instant::now();
-        let (locked_weights, recipe, _footprint) =
+        let (locked_weights, recipe, footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
-        // 3. Extract vocabulary/template and tokenize prompt in-process
-        let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
-        let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
+        // 3. Extract vocabulary/template and tokenize prompt in-process (skipped for numerical tensor models)
+        let (tokenizer, prompt_tokens) = if is_numerical_no_tok(recipe.architecture_id()) {
+            (None, vec![0_u32])
+        } else {
+            let tok = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
+            let pts = tok.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
+            (Some(tok), pts)
+        };
         let resolved_policy = resolve_engine_policy(
             config.split,
             recipe.architecture_id(),
             prompt_tokens.len(),
             resolved_affinity.effective_mask,
         );
-        let gen_config = tokenizer.generation_config(config.ignore_eos);
+        let mut engine = SinglePromptEngine::new().with_phase_policy(resolved_policy);
+        if let Some(tok) = tokenizer.as_ref() {
+            engine = engine.with_generation_config(tok.generation_config(config.ignore_eos));
+        }
         (
             worker_pool,
             resolved_affinity,
@@ -929,17 +959,16 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             before,
             locked_weights,
             recipe,
+            footprint,
             tokenizer,
             prompt_tokens,
             effective_core_mask,
             thread_count,
             load_ms,
-            SinglePromptEngine::new()
-                .with_phase_policy(resolved_policy)
-                .with_generation_config(gen_config),
+            engine,
         )
     };
-    let tokenizer_vocab_size = tokenizer.vocab_size();
+    let tokenizer_vocab_size = tokenizer.as_ref().map_or(1, |t| t.vocab_size());
 
     let max_tokens = config
         .max_tokens
@@ -1027,6 +1056,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             recipe.as_ref(),
             &model_view,
             locked_weights.metadata(),
+            locked_weights.sidecar_config_json(),
             &prompt_tokens,
             n_ctx,
             repeat_count,
@@ -1112,7 +1142,6 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     bench::verify_cluster_masks(&affinity, &exec_plan, observed_matmul, observed_vector)?;
 
     // 6. Real GGUF model metadata, memory footprint & compute/bandwidth cost-profile telemetry
-    let footprint = calculate_footprint(locked_weights.metadata(), n_ctx)?;
     let total_weight_elems: u64 = locked_weights
         .metadata()
         .tensors()
@@ -1151,7 +1180,12 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         .and_then(|s| s.to_str())
         .unwrap_or(model_path)
         .to_owned();
-    let architecture = locked_weights.metadata().architecture().to_owned();
+    let meta_arch = locked_weights.metadata().architecture();
+    let architecture = if meta_arch.is_empty() || meta_arch == "unknown" {
+        recipe.architecture_id().to_owned()
+    } else {
+        meta_arch.to_owned()
+    };
     let model_identity = ModelIdentity {
         name: model_name,
         architecture: architecture.clone(),
@@ -1253,7 +1287,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     }
     let _ = out.flush();
 
-    if !is_non_causal && config.is_eval_benchmark() {
+    if !is_non_causal
+        && config.is_eval_benchmark()
+        && let Some(tok) = tokenizer.as_ref()
+    {
         let cluster_label = if worker_pool.is_dual() {
             "both".to_owned()
         } else {
@@ -1267,7 +1304,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             &locked_weights,
             recipe.as_ref(),
             &footprint,
-            &tokenizer,
+            tok,
             &mut engine,
             &report.effective_core_mask,
             thread_count as u32,

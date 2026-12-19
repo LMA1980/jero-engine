@@ -25,7 +25,9 @@ use jero_kernels_rvv::repack::{
 };
 
 use crate::affinity::WorkerPool;
-use crate::capability::{verify_model_capabilities, verify_safetensors_capabilities};
+use crate::capability::{
+    extract_sidecar_usize, verify_model_capabilities, verify_safetensors_capabilities_with_sidecar,
+};
 use crate::memory::{
     MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_memory_admission_with,
 };
@@ -451,6 +453,7 @@ pub struct LockedModelWeights {
     metadata: ModelMetadata,
     tensor_index: BTreeMap<String, usize>,
     repack_store: RepackedTensorStore,
+    sidecar_config_json: Option<String>,
 }
 
 // SAFETY: LockedModelWeights holds a read-only mapped buffer (PROT_READ) locked in physical memory.
@@ -465,11 +468,38 @@ type OpenedWeights = (
     Option<MemoryFootprint>,
 );
 
+fn load_adjacent_sidecar_config(label: &str) -> Option<String> {
+    if label.is_empty() || label == "<fd>" {
+        return None;
+    }
+    let path = Path::new(label);
+    let stem_sidecar = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|stem| path.parent().map(|p| p.join(format!("{stem}.config.json"))));
+    if let Some(cand) = stem_sidecar
+        && cand.is_file()
+        && let Ok(text) = std::fs::read_to_string(&cand)
+    {
+        return Some(text);
+    }
+    if let Some(dir) = path.parent() {
+        let cand = dir.join("config.json");
+        if cand.is_file()
+            && let Ok(text) = std::fs::read_to_string(&cand)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
 type ParsedWeights = (
     ModelContainerFormat,
     ModelMetadata,
     Option<Box<dyn ArchRecipe>>,
     Option<MemoryFootprint>,
+    Option<String>,
 );
 
 #[allow(clippy::too_many_lines)]
@@ -578,29 +608,58 @@ fn open_from_file_inner<I: MemoryInspector>(
         let container = ParsedModelContainer::parse(slice)?;
         let format = container.format();
         let metadata = container.metadata().clone();
+        let sidecar_config_json = match &container {
+            ParsedModelContainer::SafeTensors(_) => load_adjacent_sidecar_config(label),
+            ParsedModelContainer::Gguf(_) => None,
+        };
         if let Some((opt_n_ctx, inspector)) = admission {
             let recipe = match &container {
                 ParsedModelContainer::Gguf(gguf) => verify_model_capabilities(gguf)?,
-                ParsedModelContainer::SafeTensors(st) => verify_safetensors_capabilities(st)?,
+                ParsedModelContainer::SafeTensors(st) => {
+                    verify_safetensors_capabilities_with_sidecar(
+                        st,
+                        sidecar_config_json.as_deref(),
+                    )?
+                }
             };
+            let sidecar_ctx = sidecar_config_json
+                .as_deref()
+                .and_then(|cfg| extract_sidecar_usize(cfg, "context_length"));
             let effective_n_ctx = if let Some(n) = opt_n_ctx {
                 n
             } else {
-                let meta_ctx = metadata.context_length();
+                let meta_ctx = metadata.context_length().max(sidecar_ctx.unwrap_or(0));
                 if meta_ctx > 0 { meta_ctx.min(64) } else { 64 }
             };
-            let footprint = if no_mlock {
+            let footprint = if !recipe.requires_kv_cache() && metadata.context_length() == 0 {
+                MemoryFootprint {
+                    weight_bytes: file_len_u64,
+                    kv_bytes: 0,
+                    repack_arena_bytes: 0,
+                    eager_repack_enabled: false,
+                    kv_allocated_tokens: 0,
+                    kv_block_count: 0,
+                    prefill_scratch_bytes: 0,
+                    total_required_bytes: file_len_u64,
+                }
+            } else if no_mlock {
                 crate::memory::calculate_footprint(&metadata, effective_n_ctx)?
             } else {
                 check_memory_admission_with(&metadata, effective_n_ctx, inspector)?
             };
-            Ok((format, metadata, Some(recipe), Some(footprint)))
+            Ok((
+                format,
+                metadata,
+                Some(recipe),
+                Some(footprint),
+                sidecar_config_json,
+            ))
         } else {
-            Ok((format, metadata, None, None))
+            Ok((format, metadata, None, None, sidecar_config_json))
         }
     })();
 
-    let (format, metadata, recipe_opt, footprint_opt) = match parsed {
+    let (format, metadata, recipe_opt, footprint_opt, sidecar_config_json) = match parsed {
         Ok(res) => res,
         Err(err) => {
             // SAFETY: Unmapping and releasing flock on pre-flight rejection before any mlock.
@@ -688,6 +747,7 @@ fn open_from_file_inner<I: MemoryInspector>(
             metadata,
             tensor_index,
             repack_store,
+            sidecar_config_json,
         },
         recipe_opt,
         footprint_opt,
@@ -873,6 +933,12 @@ impl LockedModelWeights {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.is_locked
+    }
+
+    /// Returns the raw contents of an adjacent `HuggingFace` sidecar `config.json`, if loaded.
+    #[must_use]
+    pub fn sidecar_config_json(&self) -> Option<&str> {
+        self.sidecar_config_json.as_deref()
     }
 
     /// Returns the detected binary container format (`GGUF` or `SafeTensors`).
