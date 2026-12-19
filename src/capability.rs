@@ -2891,12 +2891,45 @@ fn recipe_admits_quant(recipe_supports: bool, arch: &str, quant: jero_core::Quan
         )
 }
 
+/// Extracts `"model_type"` from an adjacent `HuggingFace` sidecar `config.json`.
+#[must_use]
+pub fn extract_sidecar_model_type(config_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(config_json).ok()?;
+    val.get("model_type")
+        .and_then(serde_json::Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+/// Extracts a positive `usize` integer field from an adjacent `HuggingFace` sidecar `config.json`.
+#[must_use]
+pub fn extract_sidecar_usize(config_json: &str, key: &str) -> Option<usize> {
+    let val: serde_json::Value = serde_json::from_str(config_json).ok()?;
+    val.get(key)
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|&v| v > 0)
+}
+
 fn validate_recipe_against_metadata(
     recipe: &dyn ArchRecipe,
     params: &GgufHyperparams,
     metadata: &ModelMetadata,
 ) -> Result<(), K3Error> {
-    let arch = metadata.architecture();
+    validate_recipe_against_metadata_with_ctx(recipe, params, metadata, None)
+}
+
+fn validate_recipe_against_metadata_with_ctx(
+    recipe: &dyn ArchRecipe,
+    params: &GgufHyperparams,
+    metadata: &ModelMetadata,
+    sidecar_ctx_override: Option<usize>,
+) -> Result<(), K3Error> {
+    let arch = if metadata.architecture().is_empty() || metadata.architecture() == "unknown" {
+        recipe.architecture_id()
+    } else {
+        metadata.architecture()
+    };
     validate_hyperparams_invariants(params, metadata)?;
 
     for tensor in metadata.tensors() {
@@ -2912,7 +2945,7 @@ fn validate_recipe_against_metadata(
         }
     }
 
-    if metadata.context_length() == 0 {
+    if metadata.context_length() == 0 && sidecar_ctx_override.is_none_or(|c| c == 0) {
         return Err(K3Error::CapabilityMismatch {
             architecture: arch.to_owned(),
             reason: format!(
@@ -2972,18 +3005,62 @@ pub fn verify_model_capabilities(model: &GgufFile<'_>) -> Result<Box<dyn ArchRec
 pub fn verify_safetensors_capabilities(
     model: &SafeTensorsFile<'_>,
 ) -> Result<Box<dyn ArchRecipe>, K3Error> {
-    let arch = model.metadata().architecture();
-    let recipe = RecipeRegistry::instantiate_recipe_from_safetensors(model).ok_or_else(|| {
-        K3Error::CapabilityMismatch {
-            architecture: arch.to_owned(),
-            reason: format!(
-                "architecture '{arch}' is not compiled into this binary (compiled recipes: {:?})",
-                RecipeRegistry::supported_architectures()
-            ),
-        }
+    verify_safetensors_capabilities_with_sidecar(model, None)
+}
+
+/// Verifies a parsed [`SafeTensorsFile`] using an optional adjacent `HuggingFace` sidecar
+/// `config.json` when the `SafeTensors` `"__metadata__"` header omits architecture fields.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] or [`K3Error::TensorBoundsError`] on unsupported
+/// architectures, incompatible dtypes, or missing/malformed tensors.
+pub fn verify_safetensors_capabilities_with_sidecar(
+    model: &SafeTensorsFile<'_>,
+    sidecar_config_json: Option<&str>,
+) -> Result<Box<dyn ArchRecipe>, K3Error> {
+    let header_arch = model.metadata().architecture();
+    let sidecar_arch = sidecar_config_json.and_then(extract_sidecar_model_type);
+    let sidecar_ctx =
+        sidecar_config_json.and_then(|cfg| extract_sidecar_usize(cfg, "context_length"));
+
+    #[cfg(feature = "jero-arch-machine")]
+    let recipe_opt: Option<Box<dyn ArchRecipe>> = if (header_arch.is_empty()
+        || header_arch == "unknown"
+        || header_arch == "ttm"
+        || header_arch == "tinytimemixer")
+        && let Some(cfg) = sidecar_config_json
+        && matches!(sidecar_arch.as_deref(), Some("ttm" | "tinytimemixer"))
+    {
+        Some(Box::new(
+            jero_arch_machine::TtmRecipe::from_safetensors_with_config(model, cfg),
+        ))
+    } else {
+        RecipeRegistry::instantiate_recipe_from_safetensors(model)
+    };
+    #[cfg(not(feature = "jero-arch-machine"))]
+    let recipe_opt: Option<Box<dyn ArchRecipe>> =
+        RecipeRegistry::instantiate_recipe_from_safetensors(model);
+
+    let effective_arch = if header_arch.is_empty() || header_arch == "unknown" {
+        sidecar_arch.as_deref().unwrap_or(header_arch)
+    } else {
+        header_arch
+    };
+    let recipe = recipe_opt.ok_or_else(|| K3Error::CapabilityMismatch {
+        architecture: effective_arch.to_owned(),
+        reason: format!(
+            "architecture '{effective_arch}' is not compiled into this binary (compiled recipes: {:?})",
+            RecipeRegistry::supported_architectures()
+        ),
     })?;
     let params = GgufHyperparams::from_metadata(model.metadata());
-    validate_recipe_against_metadata(recipe.as_ref(), &params, model.metadata())?;
+    validate_recipe_against_metadata_with_ctx(
+        recipe.as_ref(),
+        &params,
+        model.metadata(),
+        sidecar_ctx,
+    )?;
     if !model.metadata().tensors().is_empty() {
         recipe.validate_model(model.metadata(), model)?;
     }
@@ -3093,6 +3170,15 @@ mod tests {
             }
         }
         assert!(!recipe_admits_quant(false, "llama", QuantType::Q2_K));
+        let cfg = r#"{"model_type":"tinytimemixer","context_length":512,"num_input_channels":1,"prediction_length":96}"#;
+        assert_eq!(
+            extract_sidecar_model_type(cfg).as_deref(),
+            Some("tinytimemixer")
+        );
+        assert_eq!(extract_sidecar_usize(cfg, "context_length"), Some(512));
+        assert_eq!(extract_sidecar_usize(cfg, "num_input_channels"), Some(1));
+        assert_eq!(extract_sidecar_usize(cfg, "prediction_length"), Some(96));
+        assert_eq!(extract_sidecar_usize(cfg, "missing"), None);
         #[cfg(feature = "jero-arch-gemma")]
         {
             assert!(archs.contains(&"gemma2"));
