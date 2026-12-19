@@ -385,7 +385,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-bitnet"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#bd7481a393863051b2198fb93575fd82f571235a"
+source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#0ae1f2d2431d9a0ae97acbab8f93afc26835bdaa"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-machine"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#9a1f2b1d4acc53b36eb6cc18a3b45ce3b1a6699d"
+source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#9eed9f6d8cfbae3ffb239f8757995cce21584103"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
