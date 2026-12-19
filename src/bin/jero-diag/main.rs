@@ -765,6 +765,8 @@ fn run_non_causal_arm(
         }
         #[cfg(target_os = "linux")]
         {
+            // SAFETY: sched_getcpu() has no preconditions or pointer arguments and returns
+            // the calling thread's CPU index, or -1 on error.
             let cpu = unsafe { libc::sched_getcpu() };
             if (0..64).contains(&cpu) {
                 observed_prefill_cores |= 1_u64 << cpu;
