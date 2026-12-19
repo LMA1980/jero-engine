@@ -385,7 +385,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-bitnet"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#498fde33402f53e59a76e39d06de505e9b490fd8"
+source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#d46c8f8bde3cca05f042562f68e27449d55272fa"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-dory"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#7e8458458b82b386b064764c8c78a67691594a06"
+source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#77cb89a325c347a1e36199d6011cbd094a1e734c"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -564,7 +564,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#076ec72318a615cd10f4769498653f71dd771cfc"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#49d254ab6db139ff5865e8661f34dced10b05396"
 dependencies = [
  "jero-core",
  "rayon",
