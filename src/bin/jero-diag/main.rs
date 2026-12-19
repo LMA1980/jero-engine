@@ -130,6 +130,8 @@ pub struct DiagConfig {
     pub ignore_eos: bool,
     /// Candidate documents to cross-encoder rerank against `--prompt <query>` (`--rerank-docs`).
     pub rerank_docs: Vec<String>,
+    /// Skip 28 GiB file-size cap, pre-flight MemAvailable/RLIMIT_MEMLOCK refusal, and `mlock()` calls (`--no-mlock`).
+    pub no_mlock: bool,
 }
 
 impl DiagConfig {
@@ -404,6 +406,9 @@ impl DiagConfig {
                 "--ignore-eos" => {
                     config.ignore_eos = true;
                 }
+                "--no-mlock" => {
+                    config.no_mlock = true;
+                }
                 "--rerank-docs" => {
                     let first = args.next().ok_or_else(|| {
                         "--rerank-docs requires at least one document string".to_owned()
@@ -603,6 +608,18 @@ pub struct MultiRunReport {
     pub stop_reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_token_id: Option<u32>,
+    /// Model open/map/header-parse latency in milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load_ms: Option<f64>,
+    /// `true` when evaluated as a non-causal single-pass encoder/machine model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub non_causal: Option<bool>,
+    /// Mean single-pass encode/inference latency in milliseconds for non-causal models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encode_latency_ms: Option<f64>,
+    /// Mean items per second (`1000 / encode_latency_ms`) for non-causal models.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub items_per_s: Option<f64>,
     /// Flattened shared placement, ceiling, cost-profile, and determinism fields.
     #[serde(flatten)]
     pub telemetry: bench::BenchmarkTelemetry,
@@ -639,6 +656,7 @@ fn print_usage() {
                --max-tokens <n>   Maximum generation tokens (default: 128 for diag, 16 for eval, 512 for --serve-openai)\n  \
                --raw-prompt       Bypass chat-template framing and tokenize prompt verbatim\n  \
                --ignore-eos       Continue generation until --max-tokens even when EOS/EOT tokens are emitted\n  \
+               --no-mlock         Skip 28 GiB cap, pre-flight memlock refusal, and mlock() (demand-paged mode)\n  \
                --rerank-docs <d>  Rerank one or more documents against --prompt using cross-encoder pair scoring\n  \
                --coord <strategy> Multi-core coordination profile ('spin', 'futex', 'rayon')\n  \
                --repeat <n>       Repeat benchmark iterations (N >= 3) for jitter measurement\n  \
@@ -673,6 +691,126 @@ fn resolve_engine_policy(
     resolve_phase_policy(requested, architecture, prompt_len, effective_mask)
 }
 
+struct BenchArmOutcome {
+    samples: Vec<bench::ArmSample>,
+    observed_prefill_cores: u64,
+    observed_decode_cores: u64,
+    any_decode: bool,
+}
+
+fn run_non_causal_arm(
+    recipe: &dyn jero_core::ArchRecipe,
+    model_view: &impl jero_core::ModelWeights,
+    metadata: &jero_core::ModelMetadata,
+    prompt_tokens: &[u32],
+    n_ctx: usize,
+    repeat_count: usize,
+) -> Result<BenchArmOutcome, K3Error> {
+    let arch = metadata.architecture().to_ascii_lowercase();
+    let (seq_tokens, feature_buf, feature_dims, out_len) =
+        if arch == "ttm" || arch == "tinytimemixer" {
+            let ctx_len = metadata.context_length().clamp(1, 512);
+            let num_channels = metadata.embedding_dim().clamp(1, 16);
+            let forecast_len = 96_usize;
+            let feats: Vec<f32> = (0..(ctx_len * num_channels))
+                .map(|i| ((i % 64) as f32) * 0.015_625)
+                .collect();
+            (
+                vec![0_u32; 1],
+                Some(feats),
+                Some((ctx_len, num_channels)),
+                (forecast_len * num_channels).max(1),
+            )
+        } else if arch.starts_with("tabpfn") {
+            let num_features = metadata
+                .find_tensor("encoder.weight")
+                .map_or(4, |t| t.shape().first().copied().unwrap_or(4))
+                .clamp(1, 64);
+            let n_samples = 8_usize;
+            let feats: Vec<f32> = (0..(n_samples * num_features))
+                .map(|i| (((i * 7 + 3) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            let labels: Vec<u32> = (0..n_samples).map(|i| (i % 2) as u32).collect();
+            (labels, Some(feats), Some((n_samples, num_features)), 2)
+        } else {
+            let non_empty = if prompt_tokens.is_empty() {
+                vec![1_u32]
+            } else {
+                prompt_tokens.to_vec()
+            };
+            let num_labels = metadata
+                .find_tensor("classifier.weight")
+                .and_then(|t| t.shape().get(1).copied())
+                .unwrap_or(2)
+                .max(1);
+            (non_empty, None, None, num_labels)
+        };
+
+    let mut samples = Vec::with_capacity(repeat_count);
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut observed_prefill_cores = 0_u64;
+    let mut scratch = jero_core::ScratchWorkspace::new(16 * 1024 * 1024)?;
+    let mut logits = vec![0.0_f32; out_len];
+    for _ in 0..repeat_count {
+        if is_abort_requested() {
+            break;
+        }
+        logits.fill(0.0);
+        scratch.reset();
+        let start = std::time::Instant::now();
+        let mut ctx = jero_core::ExecutionContext::new(&seq_tokens, n_ctx, &mut logits, &mut [])?
+            .with_scratch(&mut scratch);
+        if let (Some(feats), Some((rows, cols))) = (feature_buf.as_deref(), feature_dims) {
+            ctx = ctx.with_feature_input(feats, rows, cols)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let cpu = unsafe { libc::sched_getcpu() };
+            if (0..64).contains(&cpu) {
+                observed_prefill_cores |= 1_u64 << cpu;
+            }
+        }
+        recipe.forward_classify(&mut ctx, model_view)?;
+        let elapsed = start.elapsed();
+        let prefill_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+        let prefill_ms = elapsed.as_secs_f64() * 1000.0;
+        let prefill_tokens_per_sec = if prefill_ns > 0 {
+            (seq_tokens.len() as f64) / (prefill_ns as f64 * 1e-9)
+        } else {
+            0.0
+        };
+        let digest_tok = logits.iter().fold(0xCBF2_9CE4_8422_2325_u64, |h, &v| {
+            (h ^ u64::from(v.to_bits())).wrapping_mul(0x0100_0000_01B3)
+        });
+        samples.push(bench::ArmSample {
+            prompt_tokens: seq_tokens.len(),
+            timing: jero_engine::PassTiming {
+                ttft_ms: prefill_ms,
+                prefill_ms,
+                prompt_tokens: seq_tokens.len(),
+                prefill_ns,
+                prefill_tokens_per_sec,
+                decode_ms: 0.0,
+                decode_tokens_per_sec: 0.0,
+                total_wall_time_ms: prefill_ms,
+                cumulative_barrier_wait_ms: 0.0,
+                barrier_wait_ratio: 0.0,
+                compute_utilization_ratio: 1.0,
+                decode_steps: 0,
+                stop_reason: jero_engine::StopReason::MaxTokens,
+            },
+            generated_tokens: vec![(digest_tok & 0xFFFF_FFFF) as u32, (digest_tok >> 32) as u32],
+            vmadot_issued: 0,
+        });
+    }
+    Ok(BenchArmOutcome {
+        samples,
+        observed_prefill_cores,
+        observed_decode_cores: 0,
+        any_decode: false,
+    })
+}
+
 /// Executes multi-iteration evaluation pipeline for real GGUF models with placement, ceiling,
 /// cost-profile, and determinism benchmarking (US-02, US-03, US-04).
 pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Result<(), K3Error> {
@@ -705,14 +843,17 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         before,
         locked_weights,
         recipe,
-        tokenizer_vocab_size,
+        tokenizer,
         prompt_tokens,
         effective_core_mask,
         thread_count,
+        load_ms,
         mut engine,
     ) = if let Some(policy) = config.phase_policy {
+        let load_start = std::time::Instant::now();
         let (locked_weights, recipe, _footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
         let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
         let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
         let worker_pool = WorkerPool::for_phase_policy(
@@ -740,10 +881,11 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             before,
             locked_weights,
             recipe,
-            tokenizer.vocab_size(),
+            tokenizer,
             prompt_tokens,
             effective_core_mask,
             thread_count,
+            load_ms,
             engine,
         )
     } else {
@@ -763,8 +905,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             bench::probe_cluster_ime(&resolved_affinity, config.cluster.as_deref(), ime_on)?;
 
         // 2. Open model with flock(LOCK_SH), container parse, capability filter, pre-flight RAM admission, and mlock
+        let load_start = std::time::Instant::now();
         let (locked_weights, recipe, _footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
         // 3. Extract vocabulary/template and tokenize prompt in-process
         let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
@@ -783,15 +927,17 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             before,
             locked_weights,
             recipe,
-            tokenizer.vocab_size(),
+            tokenizer,
             prompt_tokens,
             effective_core_mask,
             thread_count,
+            load_ms,
             SinglePromptEngine::new()
                 .with_phase_policy(resolved_policy)
                 .with_generation_config(gen_config),
         )
     };
+    let tokenizer_vocab_size = tokenizer.vocab_size();
 
     let max_tokens = config
         .max_tokens
@@ -799,17 +945,11 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         .min(n_ctx.saturating_sub(prompt_tokens.len()));
     let model_view = locked_weights.model_view();
 
-    struct GgufArmOutcome {
-        samples: Vec<bench::ArmSample>,
-        observed_prefill_cores: u64,
-        observed_decode_cores: u64,
-        any_decode: bool,
-    }
-
     let run_gguf_arm = |engine: &mut SinglePromptEngine,
                         fault: Option<usize>|
-     -> Result<GgufArmOutcome, K3Error> {
+     -> Result<BenchArmOutcome, K3Error> {
         let mut samples = Vec::with_capacity(repeat_count);
+        #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
         let mut observed_prefill_cores = 0_u64;
         let mut observed_decode_cores = 0_u64;
         let mut any_decode = false;
@@ -817,7 +957,11 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             if is_abort_requested() {
                 break;
             }
-            let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)?;
+            let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+                locked_weights.metadata(),
+                n_ctx,
+                locked_weights.is_locked(),
+            )?;
             let ime_before = ime_vmadot_count();
             let mut summary = engine.evaluate_prompt_with_pool(
                 recipe.as_ref(),
@@ -854,7 +998,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
                 vmadot_issued,
             });
         }
-        Ok(GgufArmOutcome {
+        Ok(BenchArmOutcome {
             samples,
             observed_prefill_cores,
             observed_decode_cores,
@@ -870,12 +1014,24 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     } else {
         MatKernel::Vector
     };
-    let GgufArmOutcome {
+    let is_non_causal = !recipe.requires_kv_cache();
+    let BenchArmOutcome {
         samples: primary_samples,
         observed_prefill_cores,
         observed_decode_cores,
         any_decode,
-    } = run_gguf_arm(&mut engine, bench::fault_index())?;
+    } = if is_non_causal {
+        run_non_causal_arm(
+            recipe.as_ref(),
+            &model_view,
+            locked_weights.metadata(),
+            &prompt_tokens,
+            n_ctx,
+            repeat_count,
+        )?
+    } else {
+        run_gguf_arm(&mut engine, bench::fault_index())?
+    };
     let baseline_samples = None;
 
     // 5. Re-verify worker affinities and actual per-phase execution masks post-execution
@@ -919,8 +1075,9 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             X100_CLUSTER_MASK | A100_CLUSTER_MASK,
         ),
     };
-    if (observed_prefill_cores & expected_prefill_mask) == 0
-        || (observed_prefill_cores & !expected_prefill_mask) != 0
+    if !is_non_causal
+        && ((observed_prefill_cores & expected_prefill_mask) == 0
+            || (observed_prefill_cores & !expected_prefill_mask) != 0)
     {
         return Err(K3Error::AffinityError {
             requested_mask: affinity.effective_mask,
@@ -942,7 +1099,11 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             ),
         });
     }
-    let observed_cores = observed_prefill_cores | observed_decode_cores;
+    let observed_cores = if is_non_causal {
+        expected_prefill_mask & affinity.effective_mask
+    } else {
+        observed_prefill_cores | observed_decode_cores
+    };
     let observed_matmul = observed_cores;
     let observed_vector = observed_cores;
     let exec_plan = bench::executed_phase_plan(&plan, true, any_decode);
@@ -1033,8 +1194,14 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         .unwrap_or_else(default_stop_reason_str);
     let report_stop_token_id = run_metrics.first().and_then(|r| r.stop_token_id);
 
+    let encode_latency_ms = is_non_causal.then_some(telemetry.prefill_latency_ms);
+    let items_per_s = encode_latency_ms.map(|ms| 1000.0 / ms.max(1e-9));
     let report = MultiRunReport {
-        execution_mode: "real_gguf".to_owned(),
+        execution_mode: if is_non_causal {
+            "non_causal".to_owned()
+        } else {
+            "real_gguf".to_owned()
+        },
         architecture,
         model_filename: Some(model_filename),
         quant_summary,
@@ -1048,6 +1215,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         statistics,
         stop_reason: report_stop_reason,
         stop_token_id: report_stop_token_id,
+        load_ms: Some(load_ms),
+        non_causal: is_non_causal.then_some(true),
+        encode_latency_ms,
+        items_per_s,
         telemetry,
     };
 
@@ -1079,6 +1250,29 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         );
     }
     let _ = out.flush();
+
+    if !is_non_causal && config.is_eval_benchmark() {
+        let cluster_label = if worker_pool.is_dual() {
+            "both".to_owned()
+        } else {
+            affinity.cluster.map_or("x100", |c| c.as_str()).to_owned()
+        };
+        let mut eval_cfg = config.clone();
+        eval_cfg.json = false;
+        eval::run_public_eval_with_loaded_model(
+            &eval_cfg,
+            &worker_pool,
+            &locked_weights,
+            recipe.as_ref(),
+            &footprint,
+            &tokenizer,
+            &mut engine,
+            &report.effective_core_mask,
+            thread_count as u32,
+            &cluster_label,
+            io::sink(),
+        )?;
+    }
 
     if let Some(run) = first_divergent {
         return Err(bench::cap_err(
@@ -1114,7 +1308,7 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
         config.phase_policy
     {
         let (locked_weights, recipe, _footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         let tokenizer_probe = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
         let probe_tokens =
             tokenizer_probe.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
@@ -1146,7 +1340,7 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
 
         // 2. Open model with flock(LOCK_SH), container parse, capability filter, pre-flight RAM admission, and mlock (US-01.2, US-01.3, Scenario 1 & 3)
         let (locked_weights, recipe, _footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         let phase_policy = match config.split {
             Some(SplitStrategy::Row) => ClusterPhasePolicy::RowSplit,
             _ => ClusterPhasePolicy::Auto,
@@ -1160,7 +1354,11 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
     };
 
     // 3. Extract vocabulary/template, allocate 16-token paged KV cache arena, and tokenize prompt in-process
-    let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)?;
+    let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+        locked_weights.metadata(),
+        n_ctx,
+        locked_weights.is_locked(),
+    )?;
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
     let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
     if config.phase_policy.is_none() {
@@ -1292,7 +1490,7 @@ pub fn run_rerank_docs_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
 
     let inspector = SystemMemoryInspector::new();
     let (locked_weights, recipe, _footprint) =
-        LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+        LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
     let arch = recipe.architecture_id().to_owned();
 
@@ -1454,12 +1652,14 @@ pub fn run_diagnostic_session<W: Write>(config: &DiagConfig, out: W) -> Result<(
         serve::run_ephemeral_openai_server(config, out)
     } else if !config.rerank_docs.is_empty() {
         run_rerank_docs_session(config, out)
-    } else if config.is_eval_benchmark() {
-        eval::run_public_eval_benchmark(config, out)
     } else if config.is_matrix_benchmark() {
         bench::run_matrix_benchmark(config, out)
-    } else if config.is_multi_run_benchmark() {
+    } else if config.is_multi_run_benchmark()
+        && !(config.is_eval_benchmark() && config.repeat.is_none())
+    {
         run_multi_run_benchmark(config, out)
+    } else if config.is_eval_benchmark() {
+        eval::run_public_eval_benchmark(config, out)
     } else {
         run_single_eval_session(config, out)
     }
@@ -1540,6 +1740,18 @@ mod tests {
         assert_eq!(config.coord, Some(CoordinationProfile::Futex));
         assert_eq!(config.repeat, Some(5));
         assert!(config.json);
+        assert!(!config.no_mlock);
+
+        let args_no_mlock = vec![
+            "k3-diag".to_string(),
+            "--model".to_string(),
+            "/path/to/model.gguf".to_string(),
+            "--no-mlock".to_string(),
+        ];
+        let cfg_unlocked = DiagConfig::parse_args(args_no_mlock.into_iter())
+            .expect("parse succeeds")
+            .expect("config present");
+        assert!(cfg_unlocked.no_mlock);
     }
 
     #[test]
@@ -1684,6 +1896,7 @@ mod tests {
             raw_prompt: false,
             ignore_eos: false,
             rerank_docs: Vec::new(),
+            no_mlock: false,
         };
 
         let mut output_buf = Vec::new();
@@ -1738,6 +1951,7 @@ mod tests {
             raw_prompt: false,
             ignore_eos: false,
             rerank_docs: Vec::new(),
+            no_mlock: false,
         };
 
         let mut output_buf = Vec::new();

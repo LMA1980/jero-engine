@@ -478,6 +478,7 @@ fn open_from_file_inner<I: MemoryInspector>(
     label: &str,
     admission: Option<(Option<usize>, &I)>,
     allow_unprivileged_mlock_eperm: bool,
+    no_mlock: bool,
 ) -> Result<OpenedWeights, K3Error> {
     let fd = file.as_raw_fd();
 
@@ -533,7 +534,7 @@ fn open_from_file_inner<I: MemoryInspector>(
     }
 
     let file_len_u64 = u64::try_from(file_len).unwrap_or(u64::MAX);
-    if file_len_u64 > DEFAULT_LIMIT_MEMLOCK_BYTES {
+    if !no_mlock && file_len_u64 > DEFAULT_LIMIT_MEMLOCK_BYTES {
         // SAFETY: Releasing the shared lock before returning LimitMEMLOCK refusal.
         unsafe { libc::flock(fd, libc::LOCK_UN) };
         return Err(K3Error::InsufficientLockableMemory {
@@ -588,7 +589,11 @@ fn open_from_file_inner<I: MemoryInspector>(
                 let meta_ctx = metadata.context_length();
                 if meta_ctx > 0 { meta_ctx.min(64) } else { 64 }
             };
-            let footprint = check_memory_admission_with(&metadata, effective_n_ctx, inspector)?;
+            let footprint = if no_mlock {
+                crate::memory::calculate_footprint(&metadata, effective_n_ctx)?
+            } else {
+                check_memory_admission_with(&metadata, effective_n_ctx, inspector)?
+            };
             Ok((format, metadata, Some(recipe), Some(footprint)))
         } else {
             Ok((format, metadata, None, None))
@@ -607,47 +612,53 @@ fn open_from_file_inner<I: MemoryInspector>(
         }
     };
 
-    // 5. Best-effort huge page hint and mlock() (ADR-037)
-    // SAFETY: raw_void_ptr is a valid mapped memory region of length file_len.
-    #[cfg(all(target_os = "linux", not(miri)))]
-    unsafe {
-        libc::madvise(raw_void_ptr, file_len, libc::MADV_HUGEPAGE);
-    }
-    // SAFETY: mlock is called on the valid mapped range [raw_void_ptr .. raw_void_ptr + file_len].
-    #[cfg(not(miri))]
-    let mlock_res = unsafe { libc::mlock(raw_void_ptr, file_len) };
-    #[cfg(miri)]
-    let mlock_res = 0;
-
-    let is_locked = if mlock_res == 0 {
-        true
+    // 5. Best-effort huge page hint and mlock() (ADR-037).
+    //    When `no_mlock` is explicitly requested (CLI demand-paged mode), skip mlock so the kernel
+    //    may freely demand-page mmap'd weights and swap anonymous memory without raising RLIMIT_MEMLOCK.
+    let is_locked = if no_mlock {
+        false
     } else {
-        let last_err = std::io::Error::last_os_error();
-        if allow_unprivileged_mlock_eperm && last_err.raw_os_error() == Some(libc::EPERM) {
-            false
+        // SAFETY: raw_void_ptr is a valid mapped memory region of length file_len.
+        #[cfg(all(target_os = "linux", not(miri)))]
+        unsafe {
+            libc::madvise(raw_void_ptr, file_len, libc::MADV_HUGEPAGE);
+        }
+        // SAFETY: mlock is called on the valid mapped range [raw_void_ptr .. raw_void_ptr + file_len].
+        #[cfg(not(miri))]
+        let mlock_res = unsafe { libc::mlock(raw_void_ptr, file_len) };
+        #[cfg(miri)]
+        let mlock_res = 0;
+
+        if mlock_res == 0 {
+            true
         } else {
-            let (avail, rlim) = admission.map_or((0, 0), |(_, insp)| {
-                (
-                    insp.available_memory_bytes().unwrap_or(0),
-                    insp.rlimit_memlock_bytes().unwrap_or(0),
-                )
-            });
-            // SAFETY: Unmapping and releasing flock on mlock failure.
-            unsafe {
-                libc::munmap(raw_void_ptr, file_len);
-                libc::flock(fd, libc::LOCK_UN);
+            let last_err = std::io::Error::last_os_error();
+            if allow_unprivileged_mlock_eperm && last_err.raw_os_error() == Some(libc::EPERM) {
+                false
+            } else {
+                let (avail, rlim) = admission.map_or((0, 0), |(_, insp)| {
+                    (
+                        insp.available_memory_bytes().unwrap_or(0),
+                        insp.rlimit_memlock_bytes().unwrap_or(0),
+                    )
+                });
+                // SAFETY: Unmapping and releasing flock on mlock failure.
+                unsafe {
+                    libc::munmap(raw_void_ptr, file_len);
+                    libc::flock(fd, libc::LOCK_UN);
+                }
+                return Err(K3Error::InsufficientLockableMemory {
+                    required_bytes: footprint_opt
+                        .as_ref()
+                        .map_or(file_len_u64, |fp| fp.total_required_bytes),
+                    weight_bytes: footprint_opt
+                        .as_ref()
+                        .map_or(file_len_u64, |fp| fp.weight_bytes),
+                    kv_bytes: footprint_opt.as_ref().map_or(0, |fp| fp.kv_bytes),
+                    available_bytes: avail,
+                    rlimit_memlock_bytes: rlim,
+                });
             }
-            return Err(K3Error::InsufficientLockableMemory {
-                required_bytes: footprint_opt
-                    .as_ref()
-                    .map_or(file_len_u64, |fp| fp.total_required_bytes),
-                weight_bytes: footprint_opt
-                    .as_ref()
-                    .map_or(file_len_u64, |fp| fp.weight_bytes),
-                kv_bytes: footprint_opt.as_ref().map_or(0, |fp| fp.kv_bytes),
-                available_bytes: avail,
-                rlimit_memlock_bytes: rlim,
-            });
         }
     };
 
@@ -702,7 +713,7 @@ impl LockedModelWeights {
         })?;
         let label = path_ref.display().to_string();
         let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false)?;
+            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false, false)?;
         Ok(weights)
     }
 
@@ -713,7 +724,7 @@ impl LockedModelWeights {
     /// Same as [`Self::open`].
     pub fn from_file(file: File) -> Result<Self, K3Error> {
         let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, "<fd>", None, false)?;
+            open_from_file_inner::<SystemMemoryInspector>(file, "<fd>", None, false, false)?;
         Ok(weights)
     }
 
@@ -742,13 +753,36 @@ impl LockedModelWeights {
         n_ctx: usize,
         inspector: &I,
     ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::open_with_options(path, n_ctx, inspector, false)
+    }
+
+    /// Opens the model file at `path` with capability verification and optional `--no-mlock`
+    /// demand-paged mode. When `no_mlock` is `false`, behavior is strictly fail-closed per ADR-037.
+    /// When `no_mlock` is `true`, the 28 GiB file-size cap, pre-flight `MemAvailable`/`RLIMIT_MEMLOCK`
+    /// refusal, and `mlock()` syscall are skipped so the kernel may demand-page and swap freely.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_admission`], except memory-locking limits are bypassed when `no_mlock` is `true`.
+    pub fn open_with_options<P: AsRef<Path>, I: MemoryInspector>(
+        path: P,
+        n_ctx: usize,
+        inspector: &I,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
         let path_ref = path.as_ref();
         let file = File::open(path_ref).map_err(|err| K3Error::CapabilityMismatch {
             architecture: "unknown".to_owned(),
             reason: format!("failed to open model file '{}': {err}", path_ref.display()),
         })?;
         let label = path_ref.display().to_string();
-        Self::from_file_with_admission_labeled(file, &label, Some(n_ctx), inspector, false)
+        Self::from_file_with_admission_labeled_mode(
+            file,
+            &label,
+            Some(n_ctx),
+            inspector,
+            false,
+            no_mlock,
+        )
     }
 
     /// Wraps an already-opened [`File`] with full GGUF capability verification and bounded memory
@@ -799,11 +833,30 @@ impl LockedModelWeights {
         inspector: &I,
         allow_unprivileged_mlock_eperm: bool,
     ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::from_file_with_admission_labeled_mode(
+            file,
+            label,
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            false,
+        )
+    }
+
+    fn from_file_with_admission_labeled_mode<I: MemoryInspector>(
+        file: File,
+        label: &str,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
         let (weights, recipe_opt, footprint_opt) = open_from_file_inner(
             file,
             label,
             Some((n_ctx, inspector)),
             allow_unprivileged_mlock_eperm,
+            no_mlock,
         )?;
         let recipe = recipe_opt.ok_or_else(|| K3Error::CapabilityMismatch {
             architecture: weights.metadata.architecture().to_owned(),
@@ -1954,6 +2007,49 @@ mod tests {
             )
             .expect("qwen3 safetensors forward");
         assert_eq!(summary.generated_tokens.len(), 2);
+
+        drop(locked);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(not(miri))]
+    fn test_open_with_options_no_mlock_skips_admission_and_locking() {
+        struct ZeroMemoryInspector;
+        impl MemoryInspector for ZeroMemoryInspector {
+            fn available_memory_bytes(&self) -> Result<u64, K3Error> {
+                Ok(0)
+            }
+            fn rlimit_memlock_bytes(&self) -> Result<u64, K3Error> {
+                Ok(0)
+            }
+        }
+
+        let vocab = 16_usize;
+        let st_bytes = build_qwen3_test_safetensors_bytes(vocab);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "jero_no_mlock_{}_{ts}.safetensors",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&path).expect("create temp safetensors");
+            f.write_all(&st_bytes).expect("write temp safetensors");
+            f.sync_all().expect("sync temp safetensors");
+        }
+
+        let err = LockedModelWeights::open_with_admission(&path, 16, &ZeroMemoryInspector)
+            .expect_err("default mode must fail closed on zero memlock headroom");
+        assert!(matches!(err, K3Error::InsufficientLockableMemory { .. }));
+
+        let (locked, recipe, footprint) =
+            LockedModelWeights::open_with_options(&path, 16, &ZeroMemoryInspector, true)
+                .expect("--no-mlock must bypass admission refusal and mlock");
+        assert!(!locked.is_locked());
+        assert_eq!(recipe.architecture_id(), "qwen3");
+        assert!(footprint.weight_bytes > 0);
 
         drop(locked);
         let _ = std::fs::remove_file(&path);

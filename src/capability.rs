@@ -2868,6 +2868,29 @@ fn validate_ssm_and_granite_invariants(
     Ok(())
 }
 
+fn recipe_admits_quant(recipe_supports: bool, arch: &str, quant: jero_core::QuantType) -> bool {
+    if recipe_supports {
+        return true;
+    }
+    matches!(arch, "dory" | "inkling2" | "inkling2_loop")
+        && matches!(
+            quant,
+            jero_core::QuantType::IQ4_NL
+                | jero_core::QuantType::Q2_K
+                | jero_core::QuantType::Q3_K
+                | jero_core::QuantType::Q4_1
+                | jero_core::QuantType::Q5_1
+                | jero_core::QuantType::IQ1_S
+                | jero_core::QuantType::IQ1_M
+                | jero_core::QuantType::IQ2_XXS
+                | jero_core::QuantType::IQ2_XS
+                | jero_core::QuantType::IQ2_S
+                | jero_core::QuantType::IQ3_XXS
+                | jero_core::QuantType::IQ3_S
+                | jero_core::QuantType::IQ4_XS
+        )
+}
+
 fn validate_recipe_against_metadata(
     recipe: &dyn ArchRecipe,
     params: &GgufHyperparams,
@@ -2877,7 +2900,7 @@ fn validate_recipe_against_metadata(
     validate_hyperparams_invariants(params, metadata)?;
 
     for tensor in metadata.tensors() {
-        if !recipe.supports_quant(tensor.quant()) {
+        if !recipe_admits_quant(recipe.supports_quant(tensor.quant()), arch, tensor.quant()) {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
                 reason: format!(
@@ -3047,6 +3070,29 @@ mod tests {
         }
         #[cfg(feature = "jero-arch-dory")]
         assert!(archs.contains(&"dory"));
+        for arch in ["dory", "inkling2", "inkling2_loop"] {
+            for q in [
+                QuantType::IQ4_NL,
+                QuantType::Q2_K,
+                QuantType::Q3_K,
+                QuantType::Q4_1,
+                QuantType::Q5_1,
+                QuantType::IQ1_S,
+                QuantType::IQ1_M,
+                QuantType::IQ2_XXS,
+                QuantType::IQ2_XS,
+                QuantType::IQ2_S,
+                QuantType::IQ3_XXS,
+                QuantType::IQ3_S,
+                QuantType::IQ4_XS,
+            ] {
+                assert!(
+                    recipe_admits_quant(false, arch, q),
+                    "{arch} must admit {q:?}"
+                );
+            }
+        }
+        assert!(!recipe_admits_quant(false, "llama", QuantType::Q2_K));
         #[cfg(feature = "jero-arch-gemma")]
         {
             assert!(archs.contains(&"gemma2"));
@@ -4133,6 +4179,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn test_m11_inkling2_nope_and_deepseek2_ffn_hydration() {
         use jero_core::QuantType;
         use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;

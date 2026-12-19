@@ -24,6 +24,7 @@ pub struct SingleSlotKvArena {
     elements_per_token: usize,
     elements_per_block: usize,
     mla_split: Option<(usize, usize)>,
+    is_locked: bool,
 }
 
 // SAFETY: SingleSlotKvArena owns an mmap/mlocked buffer of floats. Concurrent immutable access is safe.
@@ -131,6 +132,20 @@ impl SingleSlotKvArena {
     /// - Returns [`K3Error::ContextLengthExceeded`] if `n_ctx` exceeds `metadata.context_length()`.
     /// - Returns [`K3Error::InsufficientLockableMemory`] if `mmap` or `mlock` allocation fails.
     pub fn new(metadata: &ModelMetadata, n_ctx: usize) -> Result<Self, K3Error> {
+        Self::new_with_mlock(metadata, n_ctx, true)
+    }
+
+    /// Allocates an in-process single-slot KV cache arena sized for `n_ctx` tokens.
+    /// When `lock_pages` is `true`, enforces `mlock()` per ADR-037. When `lock_pages` is `false`
+    /// (opt-in `--no-mlock` CLI mode), leaves anonymous pages unlocked so the kernel may swap freely.
+    ///
+    /// # Errors
+    /// Same as [`Self::new`].
+    pub fn new_with_mlock(
+        metadata: &ModelMetadata,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Result<Self, K3Error> {
         if n_ctx == 0 {
             return Err(K3Error::CapabilityMismatch {
                 architecture: metadata.architecture().to_owned(),
@@ -148,7 +163,7 @@ impl SingleSlotKvArena {
         if !crate::memory::architecture_requires_kv_cache(metadata.architecture()) {
             return Ok(Self::empty(n_ctx));
         }
-        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx) {
+        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, lock_pages) {
             return res;
         }
 
@@ -170,7 +185,13 @@ impl SingleSlotKvArena {
         if metadata.architecture() == "deepseek2" || metadata.kv_lora_rank().is_some() {
             let kv_lora_rank = metadata.kv_lora_rank().unwrap_or(512).max(1);
             let qk_rope_head_dim = metadata.qk_rope_head_dim().unwrap_or(64).max(1);
-            return Self::with_mla_latent_dim(layer_count, kv_lora_rank, qk_rope_head_dim, n_ctx);
+            return Self::with_mla_latent_dim_mlock(
+                layer_count,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                n_ctx,
+                lock_pages,
+            );
         }
         let head_count_kv = params.head_count_kv.max(1);
         let head_dim = params
@@ -182,7 +203,7 @@ impl SingleSlotKvArena {
             })
             .max(1);
 
-        Self::with_dimensions(layer_count, head_count_kv, head_dim, n_ctx)
+        Self::with_dimensions_mlock(layer_count, head_count_kv, head_dim, n_ctx, lock_pages)
     }
 
     /// Allocates and locks an in-process single-slot KV cache arena from a parsed
@@ -223,7 +244,7 @@ impl SingleSlotKvArena {
         if !crate::memory::architecture_requires_kv_cache(metadata.architecture()) {
             return Ok(Self::empty(n_ctx));
         }
-        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx) {
+        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, true) {
             return res;
         }
 
@@ -263,6 +284,7 @@ impl SingleSlotKvArena {
     fn try_allocate_recurrent_or_hybrid(
         metadata: &ModelMetadata,
         n_ctx: usize,
+        lock_pages: bool,
     ) -> Option<Result<Self, K3Error>> {
         let arch = metadata.architecture();
         let page_size = system_page_size();
@@ -286,6 +308,7 @@ impl SingleSlotKvArena {
                     0,
                     0,
                     None,
+                    lock_pages,
                 )
             })();
             return Some(res);
@@ -322,6 +345,7 @@ impl SingleSlotKvArena {
                     head_count_kv,
                     head_dim,
                     None,
+                    lock_pages,
                 )
             })();
             return Some(res);
@@ -337,6 +361,7 @@ impl SingleSlotKvArena {
         head_count_kv: usize,
         head_dim: usize,
         mla_split: Option<(usize, usize)>,
+        lock_pages: bool,
     ) -> Result<Self, K3Error> {
         // 1. Allocate anonymous memory pages
         // SAFETY: mmap is called with valid length, anonymous mapping, and read/write protection.
@@ -361,32 +386,37 @@ impl SingleSlotKvArena {
             });
         }
 
-        // 2. Best-effort huge page hint (ADR-037)
-        // SAFETY: madvise is called on the valid anonymous memory mapping.
-        #[cfg(all(target_os = "linux", not(miri)))]
-        unsafe {
-            libc::madvise(raw_ptr, layout.aligned_bytes, libc::MADV_HUGEPAGE);
-        }
-
-        // 3. Mandatory mlock() (ADR-037)
-        // SAFETY: mlock is called on the valid anonymous memory mapping.
-        #[cfg(not(miri))]
-        let mlock_res = unsafe { libc::mlock(raw_ptr, layout.aligned_bytes) };
-        #[cfg(miri)]
-        let mlock_res = 0;
-        if mlock_res != 0 {
-            // SAFETY: Clean up mmap on mlock failure.
+        let is_locked = if lock_pages {
+            // 2. Best-effort huge page hint (ADR-037)
+            // SAFETY: madvise is called on the valid anonymous memory mapping.
+            #[cfg(all(target_os = "linux", not(miri)))]
             unsafe {
-                libc::munmap(raw_ptr, layout.aligned_bytes);
+                libc::madvise(raw_ptr, layout.aligned_bytes, libc::MADV_HUGEPAGE);
             }
-            return Err(K3Error::InsufficientLockableMemory {
-                required_bytes: u64::try_from(layout.aligned_bytes).unwrap_or(u64::MAX),
-                weight_bytes: 0,
-                kv_bytes: u64::try_from(layout.aligned_bytes).unwrap_or(u64::MAX),
-                available_bytes: 0,
-                rlimit_memlock_bytes: 0,
-            });
-        }
+
+            // 3. Mandatory mlock() (ADR-037)
+            // SAFETY: mlock is called on the valid anonymous memory mapping.
+            #[cfg(not(miri))]
+            let mlock_res = unsafe { libc::mlock(raw_ptr, layout.aligned_bytes) };
+            #[cfg(miri)]
+            let mlock_res = 0;
+            if mlock_res != 0 {
+                // SAFETY: Clean up mmap on mlock failure.
+                unsafe {
+                    libc::munmap(raw_ptr, layout.aligned_bytes);
+                }
+                return Err(K3Error::InsufficientLockableMemory {
+                    required_bytes: u64::try_from(layout.aligned_bytes).unwrap_or(u64::MAX),
+                    weight_bytes: 0,
+                    kv_bytes: u64::try_from(layout.aligned_bytes).unwrap_or(u64::MAX),
+                    available_bytes: 0,
+                    rlimit_memlock_bytes: 0,
+                });
+            }
+            true
+        } else {
+            false
+        };
 
         let ptr = raw_ptr.cast::<f32>();
 
@@ -408,6 +438,7 @@ impl SingleSlotKvArena {
             elements_per_token: layout.elements_per_token,
             elements_per_block: layout.elements_per_block,
             mla_split,
+            is_locked,
         })
     }
 
@@ -422,8 +453,30 @@ impl SingleSlotKvArena {
         head_dim: usize,
         n_ctx: usize,
     ) -> Result<Self, K3Error> {
+        Self::with_dimensions_mlock(layer_count, head_count_kv, head_dim, n_ctx, true)
+    }
+
+    /// Allocates an arena with explicitly specified model dimensions and optional `mlock()`.
+    ///
+    /// # Errors
+    /// Same as [`Self::with_dimensions`].
+    pub fn with_dimensions_mlock(
+        layer_count: usize,
+        head_count_kv: usize,
+        head_dim: usize,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Result<Self, K3Error> {
         let layout = calculate_arena_layout(layer_count, head_count_kv, head_dim, n_ctx)?;
-        Self::allocate_locked_arena(layout, n_ctx, layer_count, head_count_kv, head_dim, None)
+        Self::allocate_locked_arena(
+            layout,
+            n_ctx,
+            layer_count,
+            head_count_kv,
+            head_dim,
+            None,
+            lock_pages,
+        )
     }
 
     /// Allocates and locks an `MLA` compressed latent KV arena sized for `deepseek2`
@@ -438,6 +491,20 @@ impl SingleSlotKvArena {
         kv_lora_rank: usize,
         qk_rope_head_dim: usize,
         n_ctx: usize,
+    ) -> Result<Self, K3Error> {
+        Self::with_mla_latent_dim_mlock(layer_count, kv_lora_rank, qk_rope_head_dim, n_ctx, true)
+    }
+
+    /// Allocates an `MLA` compressed latent KV arena with optional `mlock()`.
+    ///
+    /// # Errors
+    /// Same as [`Self::with_mla_latent_dim`].
+    pub fn with_mla_latent_dim_mlock(
+        layer_count: usize,
+        kv_lora_rank: usize,
+        qk_rope_head_dim: usize,
+        n_ctx: usize,
+        lock_pages: bool,
     ) -> Result<Self, K3Error> {
         if layer_count == 0 || kv_lora_rank == 0 || qk_rope_head_dim == 0 || n_ctx == 0 {
             return Err(K3Error::CapabilityMismatch {
@@ -474,6 +541,7 @@ impl SingleSlotKvArena {
             1,
             kv_latent_dim,
             Some((kv_lora_rank, qk_rope_head_dim)),
+            lock_pages,
         )
     }
 
@@ -493,7 +561,14 @@ impl SingleSlotKvArena {
             elements_per_token: 0,
             elements_per_block: 0,
             mla_split: None,
+            is_locked: false,
         }
+    }
+
+    /// Returns `true` when physical pages are locked into RAM via `mlock()`.
+    #[must_use]
+    pub const fn is_locked(&self) -> bool {
+        self.is_locked
     }
 
     /// Returns the maximum context sequence length configured for this arena.
@@ -710,10 +785,12 @@ impl Drop for SingleSlotKvArena {
         let ptr = self.ptr.cast::<libc::c_void>();
         let bytes = self.aligned_bytes;
 
-        // SAFETY: self.ptr was mapped by mmap and locked by mlock with size aligned_bytes.
+        // SAFETY: self.ptr was mapped by mmap and conditionally locked by mlock with size aligned_bytes.
         unsafe {
             #[cfg(not(miri))]
-            libc::munlock(ptr, bytes);
+            if self.is_locked {
+                libc::munlock(ptr, bytes);
+            }
             libc::munmap(ptr, bytes);
         }
     }
@@ -961,5 +1038,17 @@ mod tests {
         assert!((k_rope_ref[7] + 1.75).abs() < f32::EPSILON);
 
         assert!(SingleSlotKvArena::with_mla_latent_dim(3, 0, 8, 16).is_err());
+    }
+
+    #[test]
+    fn test_with_dimensions_mlock_false_leaves_arena_unlocked() {
+        let unlocked =
+            SingleSlotKvArena::with_dimensions_mlock(2, 2, 8, 16, false).expect("unlocked arena");
+        assert!(!unlocked.is_locked());
+        assert_eq!(unlocked.n_ctx(), 16);
+
+        let locked =
+            SingleSlotKvArena::with_dimensions_mlock(2, 2, 8, 16, true).expect("locked arena");
+        assert!(locked.is_locked());
     }
 }

@@ -77,37 +77,38 @@ pub fn run_ephemeral_openai_server<W: Write>(
     let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
-    let (worker_pool, locked_weights, recipe, resolved_policy, mut engine) =
-        if let Some(policy) = config.phase_policy {
-            let (locked_weights, recipe, _footprint) =
-                LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
-            let worker_pool = WorkerPool::for_phase_policy(
-                policy,
-                locked_weights.metadata(),
-                16,
-                config.core_mask,
-                config.threads,
-                profile,
-            )?;
-            worker_pool.verify_live_affinities()?;
-            let effective = worker_pool.phase_policy().unwrap_or(policy);
-            let engine = SinglePromptEngine::new().with_phase_policy(effective);
-            (worker_pool, locked_weights, recipe, effective, engine)
-        } else {
-            let resolved_affinity =
-                resolve_affinity(config.cluster.as_deref(), config.core_mask, config.threads)?;
-            let worker_pool = WorkerPool::with_coordination(resolved_affinity, profile)?;
-            worker_pool.verify_live_affinities()?;
-            let (locked_weights, recipe, _footprint) =
-                LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
-            (
-                worker_pool,
-                locked_weights,
-                recipe,
-                ClusterPhasePolicy::Auto,
-                SinglePromptEngine::new(),
-            )
-        };
+    let (worker_pool, locked_weights, recipe, resolved_policy, mut engine) = if let Some(policy) =
+        config.phase_policy
+    {
+        let (locked_weights, recipe, _footprint) =
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        let worker_pool = WorkerPool::for_phase_policy(
+            policy,
+            locked_weights.metadata(),
+            16,
+            config.core_mask,
+            config.threads,
+            profile,
+        )?;
+        worker_pool.verify_live_affinities()?;
+        let effective = worker_pool.phase_policy().unwrap_or(policy);
+        let engine = SinglePromptEngine::new().with_phase_policy(effective);
+        (worker_pool, locked_weights, recipe, effective, engine)
+    } else {
+        let resolved_affinity =
+            resolve_affinity(config.cluster.as_deref(), config.core_mask, config.threads)?;
+        let worker_pool = WorkerPool::with_coordination(resolved_affinity, profile)?;
+        worker_pool.verify_live_affinities()?;
+        let (locked_weights, recipe, _footprint) =
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        (
+            worker_pool,
+            locked_weights,
+            recipe,
+            ClusterPhasePolicy::Auto,
+            SinglePromptEngine::new(),
+        )
+    };
 
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
     engine.set_generation_config(tokenizer.generation_config(config.ignore_eos));
@@ -381,8 +382,12 @@ fn process_chat_completions(
     let remaining_ctx = n_ctx.saturating_sub(prompt_tokens.len());
     let effective_max_tokens = req_max_tokens.min(remaining_ctx);
 
-    let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)
-        .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
+    let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+        locked_weights.metadata(),
+        n_ctx,
+        locked_weights.is_locked(),
+    )
+    .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
     let mut detok = tokenizer.streaming_detokenizer();
     let ignore_eos = engine.generation_config().ignore_eos;
     let mut generated_text = String::new();
@@ -569,8 +574,12 @@ fn process_text_completions(
                 "finish_reason": finish_reason,
             }));
         } else {
-            let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)
-                .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
+            let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+                locked_weights.metadata(),
+                n_ctx,
+                locked_weights.is_locked(),
+            )
+            .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
             let mut detok = tokenizer.streaming_detokenizer();
             let ignore_eos = engine.generation_config().ignore_eos;
             let mut generated_text = String::new();
@@ -678,8 +687,12 @@ fn evaluate_completion_with_logprobs(
     worker_pool: &WorkerPool,
     resolved_policy: ClusterPhasePolicy,
 ) -> Result<(String, usize, &'static str, CompletionLogprobs), (u16, String)> {
-    let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)
-        .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
+    let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+        locked_weights.metadata(),
+        n_ctx,
+        locked_weights.is_locked(),
+    )
+    .map_err(|e| (500_u16, format!("KV arena allocation failed: {e}")))?;
     let vocab_size = tokenizer.vocab_size();
     let logits_len = infer_logits_buffer_len(locked_weights, vocab_size);
     let mut logits = vec![0.0_f32; logits_len];
