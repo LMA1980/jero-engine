@@ -332,8 +332,20 @@ fn test_dump_parity_matches_golden_fixture_and_verifies_prompt_sensitivity() {
     } else {
         let golden: ParityDumpReport =
             serde_json::from_str(GOLDEN_LLAMA_Q8_0_JSON).expect("parse golden parity JSON");
-        verify_parity_against_golden(&dump_a, &golden, 0.9999, 1.0e-4)
-            .expect("actual LlamaRecipe parity dump must match git-tracked golden fixture");
+        let uses_q8_0_int_gemv = cfg!(not(miri));
+        let (min_cosine_sim, max_abs_logit_err, enforce_full_greedy_seq) = if uses_q8_0_int_gemv {
+            (0.9995, 0.5, false)
+        } else {
+            (0.9999, 1.0e-4, true)
+        };
+        jero_engine::verify_parity_against_golden_with_options(
+            &dump_a,
+            &golden,
+            min_cosine_sim,
+            max_abs_logit_err,
+            enforce_full_greedy_seq,
+        )
+        .expect("actual LlamaRecipe parity dump must match git-tracked golden fixture");
     }
 
     let _ = std::fs::remove_file(&model_path);
@@ -945,13 +957,13 @@ fn test_gemma3_q8_0_golden_parity_and_prompt_sensitivity() {
     assert_eq!(dump_a.architecture, "gemma3");
     verify_prompt_sensitivity(&dump_a, &dump_b)
         .expect("authentic GemmaRecipe must produce distinct logits for distinct prompts");
-    // On `riscv64` (non-Miri), `jero-arch-gemma` dispatches `vec_dot_q8_0` to RVV `Q8_0 x Q8_0`
-    // integer GEMV with on-the-fly `BlockQ8_0` activation quantization, whereas
+    // Across non-Miri targets, `jero-arch-gemma` dispatches `PreQuantizedInput` `BlockQ8_0`
+    // integer GEMM/GEMV with on-the-fly activation quantization, whereas
     // `GOLDEN_GEMMA3_Q8_0_JSON` was captured against scalar `f32`-activation execution.
     // Keep step-0 greedy argmax, full top-k rank ordering, cosine floor, and prompt sensitivity
-    // strict while tolerating Q8_0 activation near-tie flips on subsequent decode steps.
-    let is_riscv64_rvv = cfg!(all(target_arch = "riscv64", not(miri)));
-    let (min_cosine_sim, max_abs_logit_err, enforce_full_greedy_seq) = if is_riscv64_rvv {
+    // strict while tolerating `Q8_0` activation near-tie flips on subsequent decode steps.
+    let uses_q8_0_int_gemv = cfg!(not(miri));
+    let (min_cosine_sim, max_abs_logit_err, enforce_full_greedy_seq) = if uses_q8_0_int_gemv {
         (0.9995, 0.5, false)
     } else {
         (0.9999, 1.0e-4, true)

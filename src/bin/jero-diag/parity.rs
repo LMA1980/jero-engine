@@ -46,39 +46,44 @@ pub fn run_parity_dump<W: Write>(
     let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
     let inspector = SystemMemoryInspector::new();
-    let (worker_pool, locked_weights, recipe, resolved_policy) =
-        if let Some(policy) = config.phase_policy {
-            let (locked_weights, recipe, _footprint) =
-                LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
-            let tokenizer_probe = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
-            let probe_tokens = tokenizer_probe.tokenize_prompt(prompt_text, false, n_ctx)?;
-            let worker_pool = WorkerPool::for_phase_policy(
-                policy,
-                locked_weights.metadata(),
-                probe_tokens.len(),
-                config.core_mask,
-                config.threads,
-                profile,
-            )?;
-            worker_pool.verify_live_affinities()?;
-            let effective = worker_pool.phase_policy().unwrap_or(policy);
-            (worker_pool, locked_weights, recipe, effective)
-        } else {
-            let resolved_affinity =
-                resolve_affinity(config.cluster.as_deref(), config.core_mask, config.threads)?;
-            let worker_pool = WorkerPool::with_coordination(resolved_affinity, profile)?;
-            worker_pool.verify_live_affinities()?;
-            let (locked_weights, recipe, _footprint) =
-                LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
-            (
-                worker_pool,
-                locked_weights,
-                recipe,
-                ClusterPhasePolicy::Auto,
-            )
-        };
+    let (worker_pool, locked_weights, recipe, resolved_policy) = if let Some(policy) =
+        config.phase_policy
+    {
+        let (locked_weights, recipe, _footprint) =
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        let tokenizer_probe = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
+        let probe_tokens = tokenizer_probe.tokenize_prompt(prompt_text, false, n_ctx)?;
+        let worker_pool = WorkerPool::for_phase_policy(
+            policy,
+            locked_weights.metadata(),
+            probe_tokens.len(),
+            config.core_mask,
+            config.threads,
+            profile,
+        )?;
+        worker_pool.verify_live_affinities()?;
+        let effective = worker_pool.phase_policy().unwrap_or(policy);
+        (worker_pool, locked_weights, recipe, effective)
+    } else {
+        let resolved_affinity =
+            resolve_affinity(config.cluster.as_deref(), config.core_mask, config.threads)?;
+        let worker_pool = WorkerPool::with_coordination(resolved_affinity, profile)?;
+        worker_pool.verify_live_affinities()?;
+        let (locked_weights, recipe, _footprint) =
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        (
+            worker_pool,
+            locked_weights,
+            recipe,
+            ClusterPhasePolicy::Auto,
+        )
+    };
 
-    let mut kv_arena = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)?;
+    let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+        locked_weights.metadata(),
+        n_ctx,
+        locked_weights.is_locked(),
+    )?;
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
     let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, false, n_ctx)?;
     let quant_str = QuantizationInfo::from_descriptors(locked_weights.metadata().tensors()).primary;

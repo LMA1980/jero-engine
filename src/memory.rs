@@ -312,12 +312,19 @@ pub(crate) const fn is_pure_recurrent_arch(arch: &str) -> bool {
 }
 
 /// Returns `true` when `arch` interleaves attention layers with SSM/short-conv layers (`jamba`,
-/// `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`).
+/// `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`, `lfm3`, `nemotron_h`, `nemotron_h_moe`).
 #[must_use]
 pub(crate) const fn is_hybrid_ssm_arch(arch: &str) -> bool {
     matches!(
         arch.as_bytes(),
-        b"jamba" | b"zamba2" | b"granitehybrid" | b"lfm2" | b"lfm2moe"
+        b"jamba"
+            | b"zamba2"
+            | b"granitehybrid"
+            | b"lfm2"
+            | b"lfm2moe"
+            | b"lfm3"
+            | b"nemotron_h"
+            | b"nemotron_h_moe"
     )
 }
 
@@ -464,8 +471,8 @@ pub(crate) fn default_hybrid_layer_schedule(arch: &str, num_layers: usize) -> Ve
     for idx in 0..num_layers {
         let is_attn = match arch {
             "jamba" | "zamba2" => idx % 8 == 4,
-            "granitehybrid" => idx % 8 == 7,
-            "lfm2" | "lfm2moe" => matches!(idx % 16, 2 | 5 | 8 | 10 | 12 | 14),
+            "granitehybrid" | "nemotron_h" | "nemotron_h_moe" => idx % 8 == 7,
+            "lfm2" | "lfm2moe" | "lfm3" => matches!(idx % 16, 2 | 5 | 8 | 10 | 12 | 14),
             _ => true,
         };
         if is_attn {
@@ -474,7 +481,7 @@ pub(crate) fn default_hybrid_layer_schedule(arch: &str, num_layers: usize) -> Ve
             });
             kv_slot += 1;
         } else {
-            let kind = if matches!(arch, "lfm2" | "lfm2moe") {
+            let kind = if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
                 HybridLayerKind::Lfm2ShortConv {
                     recurrent_layer_slot: rec_slot,
                 }
@@ -518,7 +525,7 @@ pub fn resolve_hybrid_layer_schedule_for_metadata(
             let mut schedule = Vec::with_capacity(num_layers);
             let mut next_kv_slot = 0_usize;
             let mut next_recurrent_slot = 0_usize;
-            let use_shortconv = matches!(arch, "lfm2" | "lfm2moe");
+            let use_shortconv = matches!(arch, "lfm2" | "lfm2moe" | "lfm3");
             for idx in 0..num_layers {
                 let kv_heads = per_layer_kv.get(idx).copied().unwrap_or(0);
                 if kv_heads > 0 {
@@ -573,7 +580,7 @@ pub(crate) fn hybrid_recurrent_slot_floats(
     d_state: usize,
     l_cache: usize,
 ) -> Option<usize> {
-    if matches!(arch, "lfm2" | "lfm2moe") {
+    if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
         let dim = hidden_dim.max(2);
         let conv_hist = l_cache.max(2) - 1;
         dim.checked_mul(conv_hist)
@@ -606,7 +613,7 @@ pub(crate) fn estimate_hybrid_recurrent_bytes_per_layer(
     let d_conv = metadata.ssm_conv_kernel().unwrap_or(4).max(2);
     let d_state = metadata.ssm_state_size().unwrap_or(default_d_state).max(1);
     let l_cache = metadata.shortconv_l_cache().unwrap_or(3).max(2);
-    let err_msg = if matches!(arch, "lfm2" | "lfm2moe") {
+    let err_msg = if matches!(arch, "lfm2" | "lfm2moe" | "lfm3") {
         "lfm2 shortconv state bytes overflowed usize"
     } else {
         "hybrid ssm state bytes overflowed usize"
@@ -883,6 +890,7 @@ pub const fn architecture_requires_kv_cache(arch: &str) -> bool {
             | b"clip"
             | b"siglip"
             | b"ttm"
+            | b"tinytimemixer"
             | b"ft-transformer"
             | b"tabpfn-v2"
     )
@@ -906,20 +914,57 @@ fn estimate_gemma_raw_kv_bytes(
             })?;
     let layer_count = metadata.layer_count().max(1);
     let head_count_kv = metadata.head_count_kv().max(1);
-    let head_dim = if metadata.head_count() > 0 {
-        metadata.embedding_dim() / metadata.head_count()
+    let head_dim = metadata
+        .key_length()
+        .unwrap_or_else(|| {
+            if metadata.head_count() > 0 {
+                metadata.embedding_dim() / metadata.head_count()
+            } else {
+                metadata.embedding_dim()
+            }
+        })
+        .max(1);
+
+    #[cfg(feature = "jero-arch-gemma")]
+    let single_slot_gemma_bytes = if metadata.architecture() == "gemma4" {
+        let g4 = crate::gemma::Gemma4Recipe::from_metadata(metadata)?;
+        let g4_layers = g4.num_layers.max(1);
+        let max_kv_dim = (0..g4_layers)
+            .map(|l| g4.layer_n_heads_kv(l).max(1) * g4.layer_head_dim(l).max(1))
+            .max()
+            .unwrap_or_else(|| head_count_kv.saturating_mul(head_dim));
+        g4_layers
+            .checked_mul(per_slot_tokens)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_mul(max_kv_dim))
+            .and_then(|v| v.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "gemma4 single-slot kv bytes calculation overflowed usize".to_owned(),
+            })?
     } else {
-        metadata.embedding_dim()
-    }
-    .max(1);
-    let policy_arch = if metadata.architecture() == "functiongemma" {
-        "gemma3"
-    } else {
-        metadata.architecture()
+        let policy_arch = if metadata.architecture() == "functiongemma" {
+            "gemma3"
+        } else {
+            metadata.architecture()
+        };
+        let policies = gemma_layer_kv_policies(policy_arch, layer_count, None);
+        estimate_hybrid_kv_cache_bytes(per_slot_tokens, head_count_kv, head_dim, &policies)?
     };
-    let policies = gemma_layer_kv_policies(policy_arch, layer_count, None);
-    let single_slot_gemma_bytes =
-        estimate_hybrid_kv_cache_bytes(per_slot_tokens, head_count_kv, head_dim, &policies)?;
+
+    #[cfg(not(feature = "jero-arch-gemma"))]
+    let single_slot_gemma_bytes = {
+        let policy_arch = if metadata.architecture() == "functiongemma" {
+            "gemma3"
+        } else {
+            metadata.architecture()
+        };
+        let policies = gemma_layer_kv_policies(policy_arch, layer_count, None);
+        estimate_hybrid_kv_cache_bytes(per_slot_tokens, head_count_kv, head_dim, &policies)?
+    };
     single_slot_gemma_bytes
         .checked_mul(slots)
         .ok_or_else(|| K3Error::TensorBoundsError {
@@ -980,6 +1025,35 @@ fn estimate_mla_raw_kv_bytes(
         })
 }
 
+#[cfg(feature = "jero-arch-dory")]
+fn estimate_inkling2_raw_kv_bytes(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+    slots: usize,
+) -> Result<usize, K3Error> {
+    let recipe = jero_arch_dory::Inkling2Recipe::from_metadata(metadata);
+    let geom = recipe.kv_geometry(n_ctx)?;
+    let single_slot_bytes = geom
+        .required_f32_len()?
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "inkling2 single-slot kv bytes calculation overflowed usize".to_owned(),
+        })?;
+    single_slot_bytes
+        .checked_mul(slots)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "inkling2 multi-slot kv bytes calculation overflowed usize".to_owned(),
+        })
+}
+
 fn estimate_raw_kv_bytes_for_slots(
     metadata: &ModelMetadata,
     n_ctx: usize,
@@ -997,6 +1071,11 @@ fn estimate_raw_kv_bytes_for_slots(
                 reason: "dory multi-slot kv bytes calculation overflowed usize".to_owned(),
             }
         });
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    if matches!(metadata.architecture(), "inkling2" | "inkling2_loop") {
+        return estimate_inkling2_raw_kv_bytes(metadata, n_ctx, slots);
     }
 
     if matches!(
@@ -1048,12 +1127,16 @@ fn estimate_raw_kv_bytes_for_slots(
         })?;
     let layer_count = metadata.layer_count().max(1);
     let head_count_kv = metadata.head_count_kv().max(1);
-    let head_dim = if metadata.head_count() > 0 {
-        metadata.embedding_dim() / metadata.head_count()
-    } else {
-        metadata.embedding_dim()
-    }
-    .max(1);
+    let head_dim = metadata
+        .key_length()
+        .unwrap_or_else(|| {
+            if metadata.head_count() > 0 {
+                metadata.embedding_dim() / metadata.head_count()
+            } else {
+                metadata.embedding_dim()
+            }
+        })
+        .max(1);
 
     let elements_per_token = 2usize
         .checked_mul(layer_count)
@@ -1192,6 +1275,57 @@ pub fn calculate_footprint_with_slots(
     calculate_footprint_inner(metadata, metadata.total_weight_bytes(), n_ctx, active_slots)
 }
 
+fn estimate_tensor_repack_bytes(quant: QuantType, padded_elems: usize) -> usize {
+    match quant {
+        // Compact 4-bit nibble layout (`smt.vpack.vv` / `PackedNibbleMatrix`):
+        // 0.5 bytes/padded-element + f16 scales (or Q4_K_M 16B headers) per 32 weights.
+        QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q4_K_M => {
+            align_up(padded_elems / 2 + padded_elems.div_ceil(32) * 2, 64)
+        }
+        // Compact 4-bit nibble layout (`PackedNibbleMeta::Q4_1`):
+        // stores both `scales_f16` and `mins_f16` per 32 padded elements.
+        QuantType::Q4_1 => align_up(padded_elems / 2 + padded_elems.div_ceil(32) * 4, 64),
+        // Expanded i8 block-scaled tile layout (`RepackedWeight`):
+        // 1 byte/padded-element + f32 scale (16B-group for K2/K3/K6, 32B-group otherwise) + optional f32 mins.
+        QuantType::Q8_0
+        | QuantType::Q5_0
+        | QuantType::Q5_1
+        | QuantType::Q2_K
+        | QuantType::Q3_K
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::TQ1_0
+        | QuantType::TQ2_0
+        | QuantType::I2_S => {
+            let group = if matches!(quant, QuantType::Q6_K | QuantType::Q3_K | QuantType::Q2_K) {
+                16
+            } else {
+                32
+            };
+            let scale_bytes = padded_elems.div_ceil(group) * size_of::<f32>();
+            let min_bytes = if crate::weights::block_scaled_quant_has_mins(quant) {
+                scale_bytes
+            } else {
+                0
+            };
+            align_up(padded_elems + scale_bytes + min_bytes, 64)
+        }
+        QuantType::F32
+        | QuantType::F16
+        | QuantType::BF16
+        | QuantType::Q8_1
+        | QuantType::MXFP4
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS => 0,
+    }
+}
+
 fn estimate_repack_and_scratch_bytes(
     metadata: &ModelMetadata,
     n_ctx: usize,
@@ -1229,49 +1363,7 @@ fn estimate_repack_and_scratch_bytes(
                 reason: "padded repack element count overflowed usize".to_owned(),
             });
         };
-        let tensor_repack = match tensor.quant() {
-            // Compact 4-bit nibble layout (`smt.vpack.vv` / `PackedNibbleMatrix`):
-            // 0.5 bytes/padded-element + f16 scales (or Q4_K_M 16B headers) per 32 weights.
-            QuantType::Q4_0 | QuantType::IQ4_NL | QuantType::Q4_K_M => {
-                align_up(padded_elems / 2 + padded_elems.div_ceil(32) * 2, 64)
-            }
-            // Compact 4-bit nibble layout (`PackedNibbleMeta::Q4_1`):
-            // stores both `scales_f16` and `mins_f16` per 32 padded elements.
-            QuantType::Q4_1 => align_up(padded_elems / 2 + padded_elems.div_ceil(32) * 4, 64),
-            // Expanded i8 block-scaled tile layout (`RepackedWeight`):
-            // 1 byte/padded-element + f32 scale (16B-group for K2/K3/K6, 32B-group otherwise) + optional f32 mins.
-            QuantType::Q8_0
-            | QuantType::Q5_0
-            | QuantType::Q5_1
-            | QuantType::Q2_K
-            | QuantType::Q3_K
-            | QuantType::Q5_K
-            | QuantType::Q6_K
-            | QuantType::TQ1_0
-            | QuantType::TQ2_0
-            | QuantType::I2_S => {
-                let group = if matches!(
-                    tensor.quant(),
-                    QuantType::Q6_K | QuantType::Q3_K | QuantType::Q2_K
-                ) {
-                    16
-                } else {
-                    32
-                };
-                let scale_bytes = padded_elems.div_ceil(group) * size_of::<f32>();
-                let min_bytes = if crate::weights::block_scaled_quant_has_mins(tensor.quant()) {
-                    scale_bytes
-                } else {
-                    0
-                };
-                align_up(padded_elems + scale_bytes + min_bytes, 64)
-            }
-            QuantType::F32
-            | QuantType::F16
-            | QuantType::BF16
-            | QuantType::Q8_1
-            | QuantType::MXFP4 => 0,
-        };
+        let tensor_repack = estimate_tensor_repack_bytes(tensor.quant(), padded_elems);
         if tensor_repack > 0 {
             for &d in dims {
                 max_proj_dim = max_proj_dim.max(d);
@@ -2136,5 +2228,65 @@ mod tests {
             .expect("must admit eager repack with ample budget");
         assert!(full.eager_repack_enabled);
         assert_eq!(full.repack_arena_bytes, big_fp.repack_arena_bytes);
+    }
+
+    #[test]
+    fn test_m11_memory_new_archs_gemma4_key_length_and_iq_repack() {
+        use jero_core::GgufValue;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        assert!(!architecture_requires_kv_cache("tinytimemixer"));
+        assert!(is_hybrid_ssm_arch("lfm3"));
+        assert!(is_hybrid_ssm_arch("nemotron_h"));
+        assert!(is_hybrid_ssm_arch("nemotron_h_moe"));
+
+        // Gemma4 explicit key_length governs KV size rather than embedding_dim / head_count.
+        let g4_bytes = create_synthetic_gguf_v3_with_kvs(
+            "gemma4",
+            32,
+            &[
+                ("gemma4.block_count", GgufValue::Uint32(4)),
+                ("gemma4.embedding_length", GgufValue::Uint32(64)),
+                ("gemma4.attention.head_count", GgufValue::Uint32(4)),
+                ("gemma4.attention.head_count_kv", GgufValue::Uint32(2)),
+                ("gemma4.attention.key_length", GgufValue::Uint32(32)),
+                ("gemma4.context_length", GgufValue::Uint32(128)),
+            ],
+            &[(
+                "blk.0.attn_q.weight",
+                QuantType::IQ4_XS,
+                &[256_usize, 64][..],
+            )],
+        );
+        let g4_gguf = GgufFile::parse(&g4_bytes).expect("parse gemma4 gguf");
+        let fp = estimate_footprint(g4_gguf.metadata(), 64).expect("gemma4 footprint");
+        // IQ4_XS keeps repack_arena_bytes = 0 and key_length=32 doubles KV over hidden/head=16.
+        assert_eq!(fp.repack_arena_bytes, 0);
+        assert!(fp.kv_bytes >= u64::try_from(4 * 64 * 2 * 2 * 32 * size_of::<f32>()).unwrap());
+
+        // Inkling2 looped passes expand cache slots cleanly.
+        let ink_bytes = create_synthetic_gguf_v3_with_kvs(
+            "inkling2_loop",
+            32,
+            &[
+                ("inkling2_loop.block_count", GgufValue::Uint32(4)),
+                ("inkling2_loop.embedding_length", GgufValue::Uint32(64)),
+                ("inkling2_loop.attention.head_count", GgufValue::Uint32(4)),
+                (
+                    "inkling2_loop.attention.head_count_kv",
+                    GgufValue::Uint32(2),
+                ),
+                ("inkling2_loop.attention.key_length", GgufValue::Uint32(16)),
+                ("inkling2_loop.loop.start", GgufValue::Uint32(1)),
+                ("inkling2_loop.loop.end", GgufValue::Uint32(3)),
+                ("inkling2_loop.loop.count", GgufValue::Uint32(3)),
+                ("inkling2_loop.context_length", GgufValue::Uint32(128)),
+            ],
+            &[],
+        );
+        let ink_gguf = GgufFile::parse(&ink_bytes).expect("parse inkling2_loop gguf");
+        let ink_fp = estimate_footprint(ink_gguf.metadata(), 64).expect("inkling2_loop footprint");
+        // 4 physical + 2 extra passes * 2 core = 8 slots -> page-aligned >= 8 * 64 * 2 * 2 * 16 * 4 bytes.
+        assert!(ink_fp.kv_bytes >= u64::try_from(8 * 64 * 2 * 2 * 16 * size_of::<f32>()).unwrap());
     }
 }

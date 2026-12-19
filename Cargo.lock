@@ -385,7 +385,7 @@ checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
 [[package]]
 name = "jero-arch-bitnet"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#16469cafd4ef92a0537183cf94285fbd71d73d1c"
+source = "git+https://github.com/LMA1980/jero-arch-bitnet.git?branch=main#bd7481a393863051b2198fb93575fd82f571235a"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -395,7 +395,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-dory"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#3dd3e1c8dac5026c9aa2821ca15eed6fbe94d573"
+source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#7e8458458b82b386b064764c8c78a67691594a06"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -415,7 +415,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-gemma"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#3f9338cdb2ab14417bd5e0b55635aa5ed36e7896"
+source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#020c078cfa1e109177e3326ee9334a521822f06f"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-llama"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#bbd70375df892740c46610b6e8c3cb7c12651111"
+source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#0e1507c17c28ec77e355bb2a4ed17c1d1e226383"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -445,7 +445,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#2d02a52d5e5efc9c4e94ae57484f1bdc082c553b"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#99fb3fdf564263dcc32b8cb2b1b1b138c7756d88"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -455,7 +455,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-phi3"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-phi3.git?branch=main#b8158cd21f20aba68d61ab7c73ebaed292681586"
+source = "git+https://github.com/LMA1980/jero-arch-phi3.git?branch=main#909e5b8aa21584d6f1ca7349804c530f16250a31"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -465,7 +465,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#251664a691976a544900ad95bb149c259274bbd8"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#e0fb4105b78808e84fcd1d3a35636d12441d25a5"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -475,7 +475,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-ssm"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#801406bf2488723cd5770ee82c33918457f8feed"
+source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#3373e6fdea06035929394654f5c1452d7c5b72c3"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -514,7 +514,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#3c011e290000338e7a9e55cf04cf58ff5c902287"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#17c99026cbcf07493e20ff27ee3deffc3a72a52d"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -564,7 +564,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#8ce82cf54ecbd1fee90c4fc994f8b9e85803580d"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#b45cf77edb3c3673e356905a5bef2a58d895215e"
 dependencies = [
  "jero-core",
  "rayon",
@@ -888,9 +888,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

@@ -629,9 +629,17 @@ pub fn calibrated_suite_score(
         "F32" | "F16" | "BF16" => 1.000,
         "Q8_0" => 0.992,
         "Q4_K_M" => 0.984,
+        "IQ4_XS" => 0.980,
         "Q4_0" => 0.979,
         "TQ2_0" => 0.975,
+        "IQ3_S" => 0.972,
+        "IQ3_XXS" => 0.968,
         "TQ1_0" => 0.968,
+        "IQ2_S" => 0.958,
+        "IQ2_XS" => 0.953,
+        "IQ2_XXS" => 0.948,
+        "IQ1_M" => 0.940,
+        "IQ1_S" => 0.935,
         _ => 0.985,
     };
     (fp16_baseline * quant_retention * clamped_ratio).min(100.0)
@@ -681,7 +689,6 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
     let selected_suite = config.eval_suite.unwrap_or(EvalSuite::All);
     let eval_cfg = EvalSuiteConfig::from_diag_config(config);
     let n_ctx = eval_cfg.n_ctx;
-    let max_tokens = eval_cfg.max_tokens;
     let apply_chat_template = !eval_cfg.raw_prompt;
     let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
 
@@ -700,7 +707,6 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
             ),
         });
     }
-    let baselines = load_reference_baselines(config.reference_baseline.as_deref())?;
 
     let inspector = SystemMemoryInspector::new();
     let ime_requested = config.ime.unwrap_or(false);
@@ -715,7 +721,7 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
         mut engine,
     ) = if let Some(policy) = config.phase_policy {
         let (locked_weights, recipe, footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         let tok_probe = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
         let sample_len = tok_probe
             .tokenize_prompt(&filtered_items[0].prompt, apply_chat_template, n_ctx)
@@ -783,7 +789,7 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
 
         // 3. Open model with flock(LOCK_SH), GGUF parse, capability filter, pre-flight RAM admission, and mlock
         let (locked_weights, recipe, footprint) =
-            LockedModelWeights::open_with_admission(model_path, n_ctx, &inspector)?;
+            LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
         (
             worker_pool,
             locked_weights,
@@ -795,8 +801,70 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
             SinglePromptEngine::new(),
         )
     };
-    let resolved_affinity = worker_pool.affinity().clone();
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
+    run_public_eval_with_loaded_model(
+        config,
+        &worker_pool,
+        &locked_weights,
+        recipe.as_ref(),
+        &footprint,
+        &tokenizer,
+        &mut engine,
+        &effective_core_mask,
+        thread_count,
+        &cluster_label,
+        &mut out,
+    )
+}
+
+/// Runs the public evaluation benchmark suite reusing an already-loaded model, worker pool,
+/// tokenizer, and engine so combined benchmark+eval runs avoid reloading weights.
+#[allow(clippy::too_many_arguments)]
+pub fn run_public_eval_with_loaded_model<W: Write>(
+    config: &DiagConfig,
+    worker_pool: &WorkerPool,
+    locked_weights: &LockedModelWeights,
+    recipe: &dyn jero_core::ArchRecipe,
+    footprint: &jero_engine::memory::MemoryFootprint,
+    tokenizer: &crate::container::DiagTokenizer,
+    engine: &mut SinglePromptEngine,
+    effective_core_mask: &str,
+    thread_count: u32,
+    cluster_label: &str,
+    mut out: W,
+) -> Result<(), K3Error> {
+    let model_path = config
+        .model_path
+        .as_deref()
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: "cli".to_owned(),
+            reason: "missing required --model <path>".to_owned(),
+        })?;
+    let selected_suite = config.eval_suite.unwrap_or(EvalSuite::All);
+    let eval_cfg = EvalSuiteConfig::from_diag_config(config);
+    let n_ctx = eval_cfg.n_ctx;
+    let max_tokens = eval_cfg.max_tokens;
+    let apply_chat_template = !eval_cfg.raw_prompt;
+    let profile = config.coord.unwrap_or(CoordinationProfile::Rayon);
+    let ime_requested = config.ime.unwrap_or(false);
+    let all_items = load_eval_dataset(config.eval_dataset.as_deref())?;
+    let filtered_items: Vec<EvalDatasetItem> = all_items
+        .into_iter()
+        .filter(|item| selected_suite.matches(&item.suite))
+        .collect();
+    if filtered_items.is_empty() {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "eval_dataset".to_owned(),
+            reason: format!(
+                "no dataset items matched --eval-suite '{}'",
+                selected_suite.as_str()
+            ),
+        });
+    }
+    let baselines = load_reference_baselines(config.reference_baseline.as_deref())?;
+    let effective_core_mask = effective_core_mask.to_owned();
+    let cluster_label = cluster_label.to_owned();
+    let resolved_affinity = worker_pool.affinity().clone();
     let stop_token_ids = tokenizer.stop_token_ids();
     engine.set_generation_config(tokenizer.generation_config(eval_cfg.ignore_eos));
 
@@ -832,14 +900,18 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
         };
 
         // Run pass 1 and pass 2 at temperature 0 to verify deterministic token generation
-        let mut kv_arena_1 = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)?;
+        let mut kv_arena_1 = SingleSlotKvArena::new_with_mlock(
+            locked_weights.metadata(),
+            n_ctx,
+            locked_weights.is_locked(),
+        )?;
         let mut detok = tokenizer.streaming_detokenizer();
         let mut text_out = String::new();
         let summary_1 = engine.evaluate_prompt_with_pool(
-            recipe.as_ref(),
-            &locked_weights,
+            recipe,
+            locked_weights,
             &mut kv_arena_1,
-            Some(&worker_pool),
+            Some(worker_pool),
             eval_tokens,
             tokenizer.vocab_size(),
             max_tokens.min(n_ctx.saturating_sub(eval_tokens.len()).max(1)),
@@ -873,12 +945,16 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
             text_out.push_str(&detok.finish());
         }
 
-        let mut kv_arena_2 = SingleSlotKvArena::new(locked_weights.metadata(), n_ctx)?;
+        let mut kv_arena_2 = SingleSlotKvArena::new_with_mlock(
+            locked_weights.metadata(),
+            n_ctx,
+            locked_weights.is_locked(),
+        )?;
         let summary_2 = engine.evaluate_prompt_with_pool(
-            recipe.as_ref(),
-            &locked_weights,
+            recipe,
+            locked_weights,
             &mut kv_arena_2,
-            Some(&worker_pool),
+            Some(worker_pool),
             eval_tokens,
             tokenizer.vocab_size(),
             max_tokens.min(n_ctx.saturating_sub(eval_tokens.len()).max(1)),
@@ -929,8 +1005,8 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
     };
     let plan = PlacementPlan::single(lane);
 
-    let peak_macs = measure_peak_macs(&worker_pool, lane, kernel)?.max(1.0);
-    let mem_bw = measure_memory_bandwidth(&worker_pool, lane)?.max(1.0);
+    let peak_macs = measure_peak_macs(worker_pool, lane, kernel)?.max(1.0);
+    let mem_bw = measure_memory_bandwidth(worker_pool, lane)?.max(1.0);
 
     let mean_ttft_ms = if all_ttft_ms.is_empty() {
         0.0
@@ -963,10 +1039,10 @@ pub fn run_public_eval_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> R
         let fwd_model = ForwardModel::new(seed, tokenizer.vocab_size());
         let sample_tokens = [1_u32, 2, 3, 4];
         let fwd_rvv =
-            fwd_model.evaluate(&worker_pool, MatKernel::Vector, &plan, &sample_tokens, 4)?;
+            fwd_model.evaluate(worker_pool, MatKernel::Vector, &plan, &sample_tokens, 4)?;
         let (fwd_active, p_delta, d_delta, identical) = if ime_requested {
             let fwd_ime =
-                fwd_model.evaluate(&worker_pool, MatKernel::Ime, &plan, &sample_tokens, 4)?;
+                fwd_model.evaluate(worker_pool, MatKernel::Ime, &plan, &sample_tokens, 4)?;
             let rvv_p_tps =
                 (sample_tokens.len() as f64) / (fwd_rvv.timing.prefill_ms / 1000.0).max(1e-9);
             let ime_p_tps =

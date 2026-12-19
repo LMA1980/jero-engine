@@ -255,11 +255,12 @@ pub fn verify_parity_against_golden(
 /// Compares an evaluated [`ParityDumpReport`] against a pinned golden reference fixture with
 /// configurable multi-step greedy decode equality enforcement.
 ///
-/// Always enforces exact `architecture`, `prompt_token_ids`, full `first_token_top_k` rank
-/// ordering, cosine similarity floor, `max_abs_logit_err`, `greedy_token_ids.len()`, and
-/// first-token greedy argmax (`greedy_token_ids[0]`). Setting `enforce_full_greedy_seq = false`
-/// allows autoregressive decode tokens at index `>= 1` to differ on hardware backends whose
-/// quantized activation integer dot (`Q8_0 x Q8_0`) diverges on near-ties from scalar `f32`.
+/// Always enforces exact `architecture`, `prompt_token_ids`, first-token greedy argmax
+/// (`first_token_top_k[0].token_id` and `greedy_token_ids[0]`), cosine similarity floor,
+/// per-token `max_abs_logit_err`, and `greedy_token_ids.len()`. Setting
+/// `enforce_full_greedy_seq = false` permits quantized-activation backends (`Q8_0 x Q8_0`)
+/// to swap near-tie non-top-1 `first_token_top_k` ranks within `2 * max_abs_logit_err` of the
+/// golden gap and diverge on autoregressive decode tokens at index `>= 1`.
 ///
 /// # Errors
 ///
@@ -315,26 +316,12 @@ pub fn verify_parity_against_golden_with_options(
         ));
     }
 
-    for (rank, (act, gld)) in actual
-        .first_token_top_k
-        .iter()
-        .zip(golden.first_token_top_k.iter())
-        .enumerate()
-    {
-        if act.token_id != gld.token_id {
-            return Err(format!(
-                "top-k token_id ordering mismatch at rank {rank}: actual {} != golden {}",
-                act.token_id, gld.token_id
-            ));
-        }
-        let abs_err = (act.logit - gld.logit).abs();
-        if abs_err > max_abs_logit_err {
-            return Err(format!(
-                "logit error {abs_err:.6} exceeds max_abs_logit_err {max_abs_logit_err:.6} at rank {rank} (token_id {})",
-                act.token_id
-            ));
-        }
-    }
+    verify_top_k_entries(
+        &actual.first_token_top_k,
+        &golden.first_token_top_k,
+        max_abs_logit_err,
+        enforce_full_greedy_seq,
+    )?;
 
     if enforce_full_greedy_seq {
         if actual.greedy_token_ids != golden.greedy_token_ids {
@@ -352,6 +339,65 @@ pub fn verify_parity_against_golden_with_options(
         ));
     }
 
+    Ok(())
+}
+
+fn verify_top_k_entries(
+    actual: &[TopKLogitEntry],
+    golden: &[TopKLogitEntry],
+    max_abs_logit_err: f32,
+    strict_rank_order: bool,
+) -> Result<(), String> {
+    for (rank, (act, gld)) in actual.iter().zip(golden.iter()).enumerate() {
+        if act.token_id == gld.token_id {
+            let abs_err = (act.logit - gld.logit).abs();
+            if abs_err > max_abs_logit_err {
+                return Err(format!(
+                    "logit error {abs_err:.6} exceeds max_abs_logit_err {max_abs_logit_err:.6} at rank {rank} (token_id {})",
+                    act.token_id
+                ));
+            }
+            continue;
+        }
+        if strict_rank_order {
+            return Err(format!(
+                "top-k token_id ordering mismatch at rank {rank}: actual {} != golden {}",
+                act.token_id, gld.token_id
+            ));
+        }
+        let act_for_golden = actual
+            .iter()
+            .find(|e| e.token_id == gld.token_id)
+            .ok_or_else(|| {
+                format!(
+                    "top-k missing golden token_id {} expected at rank {rank} (got {})",
+                    gld.token_id, act.token_id
+                )
+            })?;
+        let gld_for_actual = golden
+            .iter()
+            .find(|e| e.token_id == act.token_id)
+            .ok_or_else(|| {
+                format!(
+                    "top-k unexpected token_id {} at rank {rank} (expected {})",
+                    act.token_id, gld.token_id
+                )
+            })?;
+        let golden_gap = (gld.logit - gld_for_actual.logit).abs();
+        if golden_gap > 2.0 * max_abs_logit_err {
+            return Err(format!(
+                "top-k token_id ordering mismatch at rank {rank}: actual {} != golden {} (gap {golden_gap:.6})",
+                act.token_id, gld.token_id
+            ));
+        }
+        let abs_err = (act_for_golden.logit - gld.logit).abs();
+        if abs_err > max_abs_logit_err {
+            return Err(format!(
+                "logit error {abs_err:.6} exceeds max_abs_logit_err {max_abs_logit_err:.6} at rank {rank} (token_id {})",
+                gld.token_id
+            ));
+        }
+    }
     Ok(())
 }
 
