@@ -425,7 +425,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-llama"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#e5bc95f2fcc9e6e7d17465931708a2f171289790"
+source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#c81a19d65041e56cca635a9beda2b2e38890d305"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
