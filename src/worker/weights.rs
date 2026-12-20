@@ -16,19 +16,21 @@ use jero_core::{ArchRecipe, K3Error, ModelMetadata, ModelWeights, TensorView};
 use crate::affinity::WorkerPool;
 use crate::kv::SingleSlotKvArena;
 use crate::memory::{
-    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_demand_paged_admission_with,
-    check_memory_admission_with,
+    MemoryFootprint, MemoryInspector, MemoryResidencyMode, SystemMemoryInspector,
+    check_demand_paged_admission_with, check_memory_admission_with,
 };
 use crate::weights::{LockedModelWeights, ModelView, RepackSummary};
 
 use super::error::WorkerError;
 
-/// Admitted, read-only memory-mapped, and locked (or demand-paged `--no-mlock`/`--mmap`) model weights for `jero-engine`.
+/// Admitted, read-only memory-mapped, and locked (or demand-paged `--no-mlock`/`--mmap`/`--auto-mmap`) model weights for `jero-engine`.
 #[derive(Debug)]
 pub struct LockedWeights {
     inner: LockedModelWeights,
     recipe: Box<dyn ArchRecipe>,
     footprint: MemoryFootprint,
+    residency_mode: MemoryResidencyMode,
+    memlock_limit: Option<u64>,
     no_mlock: bool,
 }
 
@@ -59,6 +61,26 @@ impl LockedWeights {
         Self::open_with_admission_and_options(path, None, &SystemMemoryInspector::new(), no_mlock)
     }
 
+    /// Opens a model file at `path` with explicit [`MemoryResidencyMode`] and optional
+    /// operator `memlock_limit` byte ceiling override.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`], except `AutoMmap` and `ForceMmap` allow unlocked zero-copy `mmap`
+    /// when memory locking cannot cover the model.
+    pub fn open_with_residency<P: AsRef<Path>>(
+        path: P,
+        residency_mode: MemoryResidencyMode,
+        memlock_limit: Option<u64>,
+    ) -> Result<Self, WorkerError> {
+        Self::open_with_admission_and_residency(
+            path,
+            None,
+            &SystemMemoryInspector::new(),
+            residency_mode,
+            memlock_limit,
+        )
+    }
+
     /// Opens a GGUF model file at `path` with explicit context window `n_ctx` and memory `inspector`.
     ///
     /// # Errors
@@ -82,6 +104,26 @@ impl LockedWeights {
         inspector: &I,
         no_mlock: bool,
     ) -> Result<Self, WorkerError> {
+        let mode = if no_mlock {
+            MemoryResidencyMode::ForceMmap
+        } else {
+            MemoryResidencyMode::StrictMlock
+        };
+        Self::open_with_admission_and_residency(path, n_ctx, inspector, mode, None)
+    }
+
+    /// Opens a model file at `path` with explicit context window `n_ctx`, memory `inspector`,
+    /// [`MemoryResidencyMode`], and optional operator `memlock_limit` override.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_residency`].
+    pub fn open_with_admission_and_residency<P: AsRef<Path>, I: MemoryInspector>(
+        path: P,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_limit: Option<u64>,
+    ) -> Result<Self, WorkerError> {
         let p = path.as_ref();
         if !p.exists() {
             return Err(WorkerError::ResourceExhausted(format!(
@@ -97,12 +139,13 @@ impl LockedWeights {
             ))
         })?;
 
-        Self::from_file_with_label_options(
+        Self::from_file_with_label_residency(
             file,
             &p.display().to_string(),
             n_ctx,
             inspector,
-            no_mlock,
+            residency_mode,
+            memlock_limit,
         )
     }
 
@@ -139,12 +182,33 @@ impl LockedWeights {
         inspector: &I,
         no_mlock: bool,
     ) -> Result<Self, WorkerError> {
-        Self::from_file_with_label_options(
+        let mode = if no_mlock {
+            MemoryResidencyMode::ForceMmap
+        } else {
+            MemoryResidencyMode::StrictMlock
+        };
+        Self::from_fd_with_residency(fd, n_ctx, inspector, mode, None)
+    }
+
+    /// Admits an `SCM_RIGHTS` / `memfd_create` [`OwnedFd`] using explicit `n_ctx`, `inspector`,
+    /// [`MemoryResidencyMode`], and optional operator `memlock_limit` override.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_residency`].
+    pub fn from_fd_with_residency<I: MemoryInspector>(
+        fd: OwnedFd,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_limit: Option<u64>,
+    ) -> Result<Self, WorkerError> {
+        Self::from_file_with_label_residency(
             File::from(fd),
             "<scm_rights_fd>",
             n_ctx,
             inspector,
-            no_mlock,
+            residency_mode,
+            memlock_limit,
         )
     }
 
@@ -177,12 +241,13 @@ impl LockedWeights {
         Ok((weights, kv_arena))
     }
 
-    fn from_file_with_label_options<I: MemoryInspector>(
+    fn from_file_with_label_residency<I: MemoryInspector>(
         file: File,
         label: &str,
         n_ctx: Option<usize>,
         inspector: &I,
-        no_mlock: bool,
+        residency_mode: MemoryResidencyMode,
+        memlock_limit: Option<u64>,
     ) -> Result<Self, WorkerError> {
         let metadata = file.metadata().map_err(|e| {
             WorkerError::ResourceExhausted(format!(
@@ -197,23 +262,40 @@ impl LockedWeights {
             )));
         }
 
-        if !no_mlock && file_len > DEFAULT_LIMIT_MEMLOCK_BYTES {
+        let effective_ceiling = memlock_limit.map_or(DEFAULT_LIMIT_MEMLOCK_BYTES, |c| {
+            c.min(DEFAULT_LIMIT_MEMLOCK_BYTES)
+        });
+        if residency_mode == MemoryResidencyMode::StrictMlock && file_len > effective_ceiling {
             return Err(WorkerError::InsufficientLockableMemory(format!(
-                "model weight size ({file_len} bytes) exceeds operator LimitMEMLOCK bound ({DEFAULT_LIMIT_MEMLOCK_BYTES} bytes)"
+                "model weight size ({file_len} bytes) exceeds operator LimitMEMLOCK bound ({effective_ceiling} bytes)"
             )));
         }
 
         let (inner, recipe, footprint) =
-            LockedModelWeights::from_file_with_admission_labeled_options(
-                file, label, n_ctx, inspector, true, no_mlock,
+            LockedModelWeights::from_file_with_admission_labeled_residency(
+                file,
+                label,
+                n_ctx,
+                inspector,
+                true,
+                residency_mode,
+                memlock_limit,
             )?;
 
         Ok(Self {
             inner,
             recipe,
             footprint,
-            no_mlock,
+            residency_mode,
+            memlock_limit,
+            no_mlock: residency_mode == MemoryResidencyMode::ForceMmap,
         })
+    }
+
+    /// Returns the configured [`MemoryResidencyMode`] for this model instance.
+    #[must_use]
+    pub const fn residency_mode(&self) -> MemoryResidencyMode {
+        self.residency_mode
     }
 
     /// Validates memory admission for `n_ctx` against [`SystemMemoryInspector`] and instantiates
@@ -236,7 +318,10 @@ impl LockedWeights {
         n_ctx: usize,
         inspector: &I,
     ) -> Result<SingleSlotKvArena, WorkerError> {
-        if self.no_mlock {
+        if self.no_mlock
+            || !self.inner.is_locked()
+            || self.residency_mode == MemoryResidencyMode::ForceMmap
+        {
             let _ = check_demand_paged_admission_with(self.inner.metadata(), n_ctx, inspector)?;
             Ok(SingleSlotKvArena::new_with_mlock(
                 self.inner.metadata(),
@@ -247,6 +332,83 @@ impl LockedWeights {
             let _ = check_memory_admission_with(self.inner.metadata(), n_ctx, inspector)?;
             Ok(SingleSlotKvArena::new(self.inner.metadata(), n_ctx)?)
         }
+    }
+
+    /// Instantiates a [`SingleSlotKvArena`] using [`SystemMemoryInspector`], dynamically
+    /// unlocking `mlock`-pinned weights into zero-copy demand-paged `mmap` when `AutoMmap` is
+    /// active and the enlarged context window exceeds locked memory headroom.
+    ///
+    /// # Errors
+    /// Same as [`Self::instantiate_kv_arena_adaptive_with`].
+    pub fn instantiate_kv_arena_adaptive(
+        &mut self,
+        n_ctx: usize,
+    ) -> Result<SingleSlotKvArena, WorkerError> {
+        self.instantiate_kv_arena_adaptive_with(n_ctx, &SystemMemoryInspector::new())
+    }
+
+    /// Instantiates a [`SingleSlotKvArena`] against `inspector`, dynamically unlocking
+    /// `mlock`-pinned weights into zero-copy demand-paged `mmap` when `AutoMmap` is active and
+    /// locked admission or `mlock` fails for the requested `n_ctx`.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError::InsufficientLockableMemory`] if strict locking refuses admission or
+    /// if anonymous KV + scratch alone exceeds available RAM.
+    pub fn instantiate_kv_arena_adaptive_with<I: MemoryInspector>(
+        &mut self,
+        n_ctx: usize,
+        inspector: &I,
+    ) -> Result<SingleSlotKvArena, WorkerError> {
+        let effective_ceiling = self.memlock_limit.map_or(DEFAULT_LIMIT_MEMLOCK_BYTES, |c| {
+            c.min(DEFAULT_LIMIT_MEMLOCK_BYTES)
+        });
+
+        if self.no_mlock
+            || !self.inner.is_locked()
+            || self.residency_mode == MemoryResidencyMode::ForceMmap
+        {
+            let _ = check_demand_paged_admission_with(self.inner.metadata(), n_ctx, inspector)?;
+            return Ok(SingleSlotKvArena::new_with_mlock(
+                self.inner.metadata(),
+                n_ctx,
+                false,
+            )?);
+        }
+
+        if self.residency_mode == MemoryResidencyMode::StrictMlock {
+            let fp = check_memory_admission_with(self.inner.metadata(), n_ctx, inspector)?;
+            if fp.total_required_bytes > effective_ceiling {
+                return Err(WorkerError::InsufficientLockableMemory(format!(
+                    "total memory footprint ({} bytes) exceeds operator LimitMEMLOCK bound ({effective_ceiling} bytes)",
+                    fp.total_required_bytes
+                )));
+            }
+            return Ok(SingleSlotKvArena::new(self.inner.metadata(), n_ctx)?);
+        }
+
+        // AutoMmap while weights are currently mlocked: keep locked when the enlarged KV fits.
+        let locked_fits = check_memory_admission_with(self.inner.metadata(), n_ctx, inspector)
+            .ok()
+            .is_some_and(|fp| fp.total_required_bytes <= effective_ceiling);
+        if locked_fits {
+            match SingleSlotKvArena::new(self.inner.metadata(), n_ctx) {
+                Ok(arena) => return Ok(arena),
+                Err(K3Error::InsufficientLockableMemory { .. }) => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+
+        // Enlarged context exceeds locked headroom: validate anonymous KV+scratch, unlock weights,
+        // recompute the page-cache plan, and allocate a lazy demand-zeroed unlocked KV arena.
+        let fp = check_demand_paged_admission_with(self.inner.metadata(), n_ctx, inspector)?;
+        let avail = inspector.available_memory_bytes().unwrap_or(0);
+        let anon_reserve = fp.kv_bytes.saturating_add(fp.prefill_scratch_bytes as u64);
+        let _ = self.inner.unlock_to_demand_paged_mmap(avail, anon_reserve);
+        Ok(SingleSlotKvArena::new_with_mlock(
+            self.inner.metadata(),
+            n_ctx,
+            false,
+        )?)
     }
 
     /// Returns mapped length of model weights in bytes.
@@ -597,6 +759,109 @@ mod tests {
 
         drop(kv);
         drop(weights);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(feature = "jero-arch-synthetic")]
+    #[cfg_attr(miri, ignore)]
+    fn test_auto_mmap_oversized_and_dynamic_unlock_on_attach() {
+        let mut gguf_bytes = create_synthetic_gguf_v3("synthetic", 32, &[]);
+        let parsed = jero_core::GgufFile::parse(&gguf_bytes).expect("parse temp gguf");
+        let fp_small = crate::memory::calculate_footprint(parsed.metadata(), 32).expect("fp 32");
+        let fp_large = crate::memory::calculate_footprint(parsed.metadata(), 256).expect("fp 256");
+        let anon_small = fp_small
+            .kv_bytes
+            .saturating_add(fp_small.prefill_scratch_bytes as u64);
+        let anon_large = fp_large
+            .kv_bytes
+            .saturating_add(fp_large.prefill_scratch_bytes as u64);
+
+        // Size the file larger than both `tight_avail` and `squeeze_avail` (while still
+        // allowing anonymous KV + scratch to fit in available RAM).
+        let tight_avail = anon_small.saturating_add(4096);
+        let squeeze_avail = anon_large.saturating_add(4096);
+        let pad_len = usize::try_from(tight_avail.max(squeeze_avail))
+            .unwrap()
+            .saturating_add(65_536);
+        gguf_bytes.resize(gguf_bytes.len().max(pad_len), 0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "k3_worker_auto_mmap_{}_{ts}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &gguf_bytes).expect("write temp gguf");
+        let file_bytes = u64::try_from(gguf_bytes.len()).unwrap();
+        let tight = MockMemoryInspector::new(tight_avail, 128);
+
+        // 1. StrictMlock still fails closed with exit code 11.
+        let strict_err = LockedWeights::open_with_admission_and_residency(
+            &path,
+            Some(32),
+            &tight,
+            MemoryResidencyMode::StrictMlock,
+            None,
+        )
+        .expect_err("StrictMlock must reject oversized model");
+        assert_eq!(strict_err.exit_code(), 11);
+
+        // 2. AutoMmap automatically falls back to unlocked MAP_SHARED mmap when oversized.
+        let auto_weights = LockedWeights::open_with_admission_and_residency(
+            &path,
+            Some(32),
+            &tight,
+            MemoryResidencyMode::AutoMmap,
+            None,
+        )
+        .expect("AutoMmap must admit oversized model");
+        assert_eq!(auto_weights.residency_mode(), MemoryResidencyMode::AutoMmap);
+        assert!(!auto_weights.is_locked());
+        assert!(auto_weights.is_shared_mmap());
+        assert!(auto_weights.is_oversized_mmap());
+        drop(auto_weights);
+
+        // 3. AutoMmap still fails closed when anonymous KV + scratch alone exceeds available RAM.
+        let impossible = MockMemoryInspector::new(anon_small.saturating_sub(1), 128);
+        let err_anon = LockedWeights::open_with_admission_and_residency(
+            &path,
+            Some(32),
+            &impossible,
+            MemoryResidencyMode::AutoMmap,
+            None,
+        )
+        .expect_err("AutoMmap must refuse when anonymous KV + scratch exceeds RAM");
+        assert_eq!(err_anon.exit_code(), 11);
+
+        // 4. Dynamic unlock-on-attach: open with generous headroom, then upgrade context under
+        //    a tighter inspector where weights + KV(256) exceed available RAM.
+        let generous = MockMemoryInspector::new(
+            file_bytes
+                .saturating_add(anon_large)
+                .saturating_add(1_048_576),
+            file_bytes
+                .saturating_add(anon_large)
+                .saturating_add(1_048_576),
+        );
+        let mut upgrade_weights = LockedWeights::open_with_admission_and_residency(
+            &path,
+            Some(32),
+            &generous,
+            MemoryResidencyMode::AutoMmap,
+            None,
+        )
+        .expect("AutoMmap with generous headroom opens cleanly");
+        let squeeze = MockMemoryInspector::new(anon_large.saturating_add(4096), 128);
+        let kv = upgrade_weights
+            .instantiate_kv_arena_adaptive_with(256, &squeeze)
+            .expect("dynamic unlock-on-attach must succeed when anonymous KV(256) fits");
+        assert!(!upgrade_weights.is_locked());
+        assert!(upgrade_weights.is_oversized_mmap());
+        assert!(!kv.is_locked());
+
+        drop(kv);
+        drop(upgrade_weights);
         let _ = std::fs::remove_file(&path);
     }
 }

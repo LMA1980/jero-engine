@@ -6,6 +6,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::path::Path;
 
 use jero_core::{DoryKvCacheMode, K3Error, ModelMetadata, QuantType, align_up};
 
@@ -1529,6 +1530,151 @@ pub trait MemoryInspector {
     fn rlimit_memlock_bytes(&self) -> Result<u64, K3Error>;
 }
 
+/// Memory residency policy controlling `mlock()` enforcement vs. zero-copy demand-paged `mmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MemoryResidencyMode {
+    /// Fail closed (`InsufficientLockableMemory`, exit 11) when total footprint exceeds
+    /// `min(available_ram, rlimit_memlock)` or `DEFAULT_LIMIT_MEMLOCK_BYTES`, or when `mlock()` fails.
+    #[default]
+    StrictMlock,
+    /// Adaptive daemon residency: `mlock()` weights and KV arena when the full footprint fits
+    /// within lockable and available memory; automatically unlock into zero-copy `MAP_SHARED`
+    /// demand-paged `mmap` + `MmapPagingPlan` + unlocked lazy `SingleSlotKvArena` when the model
+    /// exceeds available memory, `LimitMEMLOCK`, or `mlock()` capacity (still failing closed if
+    /// anonymous KV + scratch alone exceeds available RAM).
+    AutoMmap,
+    /// Unconditional zero-copy demand-paged `mmap` (`--no-mlock` / `--mmap`).
+    ForceMmap,
+}
+
+impl MemoryResidencyMode {
+    /// Parses a residency mode string case-insensitively.
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mlock" | "strict" | "locked" => Some(Self::StrictMlock),
+            "auto" | "adaptive" | "auto-mmap" | "daemon" => Some(Self::AutoMmap),
+            "mmap" | "no-mlock" | "no_mlock" | "unlocked" | "demand-paged" => Some(Self::ForceMmap),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical string identifier for this residency mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictMlock => "mlock",
+            Self::AutoMmap => "auto",
+            Self::ForceMmap => "mmap",
+        }
+    }
+}
+
+/// Extracts the relative cgroup v2 path following `0::` from `/proc/self/cgroup` contents.
+///
+/// Leading slashes are stripped (`0::/` returns `Some("")`). Paths containing `..` segments are
+/// rejected (`None`).
+#[must_use]
+pub fn parse_cgroup_v2_rel_path(proc_self_cgroup: &str) -> Option<&str> {
+    for line in proc_self_cgroup.lines() {
+        if let Some(raw_rel) = line.strip_prefix("0::") {
+            let rel = raw_rel.trim().trim_start_matches('/');
+            if rel.is_empty() {
+                return Some("");
+            }
+            if rel.split('/').any(|seg| seg.is_empty() || seg == "..") {
+                return None;
+            }
+            return Some(rel);
+        }
+    }
+    None
+}
+
+/// Parses a cgroup v2 `memory.max` file value, returning `None` for `"max"` or empty strings.
+#[must_use]
+pub fn parse_cgroup_memory_max(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "max" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+/// Extracts reclaimable page-cache bytes from cgroup v2 `memory.stat` (`file` or `inactive_file`).
+#[must_use]
+pub fn parse_cgroup_reclaimable_file_bytes(memory_stat: &str) -> u64 {
+    let mut inactive_file: Option<u64> = None;
+    for line in memory_stat.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(key) = parts.next() else { continue };
+        let Some(val_str) = parts.next() else {
+            continue;
+        };
+        if key == "file" {
+            if let Ok(bytes) = val_str.parse::<u64>() {
+                return bytes;
+            }
+        } else if key == "inactive_file" {
+            if let Ok(bytes) = val_str.parse::<u64>() {
+                inactive_file = Some(bytes);
+            }
+        }
+    }
+    inactive_file.unwrap_or(0)
+}
+
+/// Computes the minimum effective available memory across the process's cgroup v2 path and every
+/// ancestor directory up to `cgroup_root`.
+///
+/// Reclaimable page-cache bytes (`file` / `inactive_file` in `memory.stat`) are subtracted from
+/// `memory.current` so clean cached model weight pages do not artificially shrink available RAM.
+#[must_use]
+pub fn effective_cgroup_v2_available_bytes_with<F>(
+    proc_self_cgroup: &str,
+    cgroup_root: &Path,
+    read_to_string: F,
+) -> Option<u64>
+where
+    F: Fn(&Path) -> Option<String>,
+{
+    let rel = parse_cgroup_v2_rel_path(proc_self_cgroup)?;
+    let mut current_dir = if rel.is_empty() {
+        cgroup_root.to_path_buf()
+    } else {
+        cgroup_root.join(rel)
+    };
+    let mut min_avail: Option<u64> = None;
+
+    loop {
+        if let Some(raw_max) = read_to_string(&current_dir.join("memory.max"))
+            && let Some(max_bytes) = parse_cgroup_memory_max(&raw_max)
+        {
+            let current_bytes = read_to_string(&current_dir.join("memory.current"))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            let stat_text = read_to_string(&current_dir.join("memory.stat")).unwrap_or_default();
+            let reclaimable = parse_cgroup_reclaimable_file_bytes(&stat_text);
+            let non_reclaimable = current_bytes.saturating_sub(reclaimable);
+            let avail = max_bytes.saturating_sub(non_reclaimable);
+            min_avail = Some(min_avail.map_or(avail, |prev| prev.min(avail)));
+        }
+
+        if current_dir == cgroup_root {
+            break;
+        }
+        let Some(parent) = current_dir.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        current_dir = parent.to_path_buf();
+    }
+
+    min_avail
+}
+
 /// Standard system memory inspector reading from Linux `/proc/meminfo` and `libc::getrlimit`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SystemMemoryInspector;
@@ -1549,6 +1695,7 @@ impl MemoryInspector for SystemMemoryInspector {
             }
         }
 
+        let mut host_avail: Option<u64> = None;
         if let Ok(file) = fs::File::open("/proc/meminfo") {
             let reader = BufReader::new(file);
             for line in reader.lines() {
@@ -1557,7 +1704,7 @@ impl MemoryInspector for SystemMemoryInspector {
                     let parts: Vec<&str> = rest.split_whitespace().collect();
                     if let Some(kb_str) = parts.first() {
                         if let Ok(kb) = kb_str.parse::<u64>() {
-                            return kb.checked_mul(1024).ok_or(
+                            host_avail = Some(kb.checked_mul(1024).ok_or(
                                 K3Error::InsufficientLockableMemory {
                                     required_bytes: 0,
                                     weight_bytes: 0,
@@ -1565,35 +1712,61 @@ impl MemoryInspector for SystemMemoryInspector {
                                     available_bytes: 0,
                                     rlimit_memlock_bytes: 0,
                                 },
-                            );
+                            )?);
+                            break;
                         }
                     }
                 }
             }
         }
 
-        // Fallback: query sysconf if /proc/meminfo parsing did not find MemAvailable
-        // SAFETY: sysconf is a POSIX query with no side effects.
-        #[cfg(target_os = "linux")]
-        let pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
-        // SAFETY: sysconf is a POSIX query with no side effects.
-        #[cfg(not(target_os = "linux"))]
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        // SAFETY: sysconf(_SC_PAGESIZE) is a POSIX query with no side effects.
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if pages > 0 && page_size > 0 {
-            if let (Ok(p), Ok(ps)) = (u64::try_from(pages), u64::try_from(page_size)) {
-                return Ok(p.saturating_mul(ps));
+        let host_avail = if let Some(avail) = host_avail {
+            avail
+        } else {
+            // Fallback: query sysconf if /proc/meminfo parsing did not find MemAvailable
+            // SAFETY: sysconf is a POSIX query with no side effects.
+            #[cfg(target_os = "linux")]
+            let pages = unsafe { libc::sysconf(libc::_SC_AVPHYS_PAGES) };
+            // SAFETY: sysconf is a POSIX query with no side effects.
+            #[cfg(not(target_os = "linux"))]
+            let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+            // SAFETY: sysconf(_SC_PAGESIZE) is a POSIX query with no side effects.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+            if pages > 0 && page_size > 0 {
+                if let (Ok(p), Ok(ps)) = (u64::try_from(pages), u64::try_from(page_size)) {
+                    p.saturating_mul(ps)
+                } else {
+                    return Err(K3Error::InsufficientLockableMemory {
+                        required_bytes: 0,
+                        weight_bytes: 0,
+                        kv_bytes: 0,
+                        available_bytes: 0,
+                        rlimit_memlock_bytes: 0,
+                    });
+                }
+            } else {
+                return Err(K3Error::InsufficientLockableMemory {
+                    required_bytes: 0,
+                    weight_bytes: 0,
+                    kv_bytes: 0,
+                    available_bytes: 0,
+                    rlimit_memlock_bytes: 0,
+                });
             }
+        };
+
+        #[cfg(target_os = "linux")]
+        if let Ok(cg_text) = fs::read_to_string("/proc/self/cgroup")
+            && let Some(cg_avail) = effective_cgroup_v2_available_bytes_with(
+                &cg_text,
+                Path::new("/sys/fs/cgroup"),
+                |p| fs::read_to_string(p).ok(),
+            )
+        {
+            return Ok(host_avail.min(cg_avail));
         }
 
-        Err(K3Error::InsufficientLockableMemory {
-            required_bytes: 0,
-            weight_bytes: 0,
-            kv_bytes: 0,
-            available_bytes: 0,
-            rlimit_memlock_bytes: 0,
-        })
+        Ok(host_avail)
     }
 
     fn rlimit_memlock_bytes(&self) -> Result<u64, K3Error> {
@@ -2441,5 +2614,113 @@ mod tests {
             .expect("available_bytes == 0 must not refuse demand-paged admission");
         assert!(!unknown_admitted.eager_repack_enabled);
         assert_eq!(unknown_admitted.repack_arena_bytes, 0);
+    }
+
+    #[test]
+    fn test_memory_residency_mode_parse_and_display() {
+        for raw in ["mlock", "STRICT", " locked "] {
+            assert_eq!(
+                MemoryResidencyMode::parse(raw),
+                Some(MemoryResidencyMode::StrictMlock)
+            );
+        }
+        for raw in ["auto", "Adaptive", "auto-mmap", "daemon"] {
+            assert_eq!(
+                MemoryResidencyMode::parse(raw),
+                Some(MemoryResidencyMode::AutoMmap)
+            );
+        }
+        for raw in ["mmap", "no-mlock", "no_mlock", "unlocked", "demand-paged"] {
+            assert_eq!(
+                MemoryResidencyMode::parse(raw),
+                Some(MemoryResidencyMode::ForceMmap)
+            );
+        }
+        assert_eq!(MemoryResidencyMode::parse("invalid"), None);
+        assert_eq!(MemoryResidencyMode::StrictMlock.as_str(), "mlock");
+        assert_eq!(MemoryResidencyMode::AutoMmap.as_str(), "auto");
+        assert_eq!(MemoryResidencyMode::ForceMmap.as_str(), "mmap");
+    }
+
+    #[test]
+    fn test_cgroup_v2_available_memory_discovery() {
+        let root = Path::new("/sys/fs/cgroup");
+
+        // Reject traversal segments and missing 0:: lines.
+        assert_eq!(parse_cgroup_v2_rel_path("1:name=systemd:/foo"), None);
+        assert_eq!(
+            parse_cgroup_v2_rel_path("0::/jero-runner.slice/../secret"),
+            None
+        );
+        assert_eq!(parse_cgroup_v2_rel_path("0::/"), Some(""));
+
+        // Unlimited "max" returns None.
+        let unlimited = effective_cgroup_v2_available_bytes_with(
+            "0::/jero-runner.slice/jero-engine.service\n",
+            root,
+            |p| {
+                if p.ends_with("memory.max") {
+                    Some("max\n".to_owned())
+                } else {
+                    None
+                }
+            },
+        );
+        assert_eq!(unlimited, None);
+
+        // Direct memory.max subtracts non-reclaimable usage (current - file).
+        let direct = effective_cgroup_v2_available_bytes_with(
+            "0::/jero-runner.slice/jero-engine.service\n",
+            root,
+            |p| match p.to_str()? {
+                "/sys/fs/cgroup/jero-runner.slice/jero-engine.service/memory.max" => {
+                    Some("2000\n".to_owned())
+                }
+                "/sys/fs/cgroup/jero-runner.slice/jero-engine.service/memory.current" => {
+                    Some("1500\n".to_owned())
+                }
+                "/sys/fs/cgroup/jero-runner.slice/jero-engine.service/memory.stat" => {
+                    Some("anon 500\nfile 1000\ninactive_file 900\n".to_owned())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(direct, Some(1500));
+
+        // Child leaf inherits tighter ancestor memory.max and falls back to inactive_file.
+        let inherited = effective_cgroup_v2_available_bytes_with(
+            "0::/jero-runner.slice/engines/model-a\n",
+            root,
+            |p| match p.to_str()? {
+                "/sys/fs/cgroup/jero-runner.slice/engines/model-a/memory.max" => {
+                    Some("max\n".to_owned())
+                }
+                "/sys/fs/cgroup/jero-runner.slice/memory.max" => Some("4000\n".to_owned()),
+                "/sys/fs/cgroup/jero-runner.slice/memory.current" => Some("1600\n".to_owned()),
+                "/sys/fs/cgroup/jero-runner.slice/memory.stat" => {
+                    Some("anon 600\ninactive_file 1000\n".to_owned())
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(inherited, Some(3400));
+
+        // Tighter leaf limit overrides looser parent limit.
+        let leaf_tighter = effective_cgroup_v2_available_bytes_with(
+            "0::/jero-runner.slice/engines/model-a\n",
+            root,
+            |p| match p.to_str()? {
+                "/sys/fs/cgroup/jero-runner.slice/engines/model-a/memory.max" => {
+                    Some("1000\n".to_owned())
+                }
+                "/sys/fs/cgroup/jero-runner.slice/engines/model-a/memory.current" => {
+                    Some("400\n".to_owned())
+                }
+                "/sys/fs/cgroup/jero-runner.slice/memory.max" => Some("4000\n".to_owned()),
+                "/sys/fs/cgroup/jero-runner.slice/memory.current" => Some("1000\n".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(leaf_tighter, Some(600));
     }
 }

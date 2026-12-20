@@ -930,6 +930,7 @@ fn test_wave2_worker_ipc_stop_reason_in_output_slab_header() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..WorkerConfig::default()
     };
     let mut engine = WorkerEngine::try_new(worker_cfg, weights).expect("init WorkerEngine");
     assert!(engine.stop_token_ids().contains(&4));

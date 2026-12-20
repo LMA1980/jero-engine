@@ -446,6 +446,7 @@ fn test_worker_engine_multi_thread_affinity_and_no_control_encroachment() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let weights = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine = jero_engine::worker::WorkerEngine::new(config, weights);
@@ -484,6 +485,7 @@ fn test_worker_engine_non_contiguous_affinity_multi_thread() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let weights = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine = jero_engine::worker::WorkerEngine::new(config, weights);
@@ -637,6 +639,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w1 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_encroach = jero_engine::worker::WorkerEngine::try_new(config_encroach, w1).unwrap_err();
@@ -658,6 +661,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w2 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_unparseable =
@@ -675,6 +679,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w3 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_excess =
@@ -693,6 +698,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w4 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_x100_t7 = jero_engine::worker::WorkerEngine::try_new(config_x100_t7, w4).unwrap_err();
@@ -717,6 +723,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w5 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_a100_sub3 =
@@ -739,6 +746,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w6 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine_x100_t4 =
@@ -758,6 +766,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         verbose: false,
         listen: false,
         no_mlock: false,
+        ..jero_engine::worker::WorkerConfig::default()
     };
     let w7 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine_ws = jero_engine::worker::WorkerEngine::try_new(config_ws, w7).expect("engine ws");
@@ -770,4 +779,27 @@ fn test_worker_engine_try_new_fail_closed_validation() {
     }
 
     let _ = std::fs::remove_file(&model_path);
+}
+
+#[test]
+fn test_systemd_unit_configures_auto_mmap_and_bounded_memlock() {
+    let unit_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/jero-engine.service");
+    let content = std::fs::read_to_string(&unit_path).expect("read deploy/jero-engine.service");
+
+    let mode_pos = content
+        .find("Environment=JERO_ENGINE_MEMORY_MODE=auto")
+        .expect("systemd unit must default JERO_ENGINE_MEMORY_MODE=auto");
+    let env_file_pos = content
+        .find("EnvironmentFile=-/etc/jero-runner/engine.env")
+        .expect("systemd unit must allow /etc/jero-runner/engine.env overrides");
+    assert!(
+        mode_pos < env_file_pos,
+        "Environment=JERO_ENGINE_MEMORY_MODE=auto must precede EnvironmentFile= so operators can override it"
+    );
+    assert!(content.contains("Environment=JERO_ENGINE_LISTEN=1"));
+    assert!(content.contains("LimitMEMLOCK=29360128K"));
+    assert!(!content.contains("LimitMEMLOCK=infinity"));
+    assert!(content.contains("MemoryHigh=26G"));
+    assert!(content.contains("MemoryMax=28G"));
 }

@@ -29,8 +29,8 @@ use crate::capability::{
     extract_sidecar_usize, verify_model_capabilities, verify_safetensors_capabilities_with_sidecar,
 };
 use crate::memory::{
-    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_demand_paged_admission_with,
-    check_memory_admission_with, system_page_size,
+    MemoryFootprint, MemoryInspector, MemoryResidencyMode, SystemMemoryInspector,
+    check_demand_paged_admission_with, check_memory_admission_with, system_page_size,
 };
 
 /// Detected binary container format backing [`LockedModelWeights`].
@@ -337,6 +337,25 @@ impl RepackedTensorStore {
     #[must_use]
     pub const fn repack_arena_budget(&self) -> Option<usize> {
         self.repack_arena_budget
+    }
+
+    /// Downgrades eager repacking and releases all cached repacked tensor allocations.
+    pub fn downgrade_and_evict(&self) {
+        let _build_guard = self
+            .build_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.budget_downgraded.store(true, Ordering::Release);
+        self.populated.store(false, Ordering::Release);
+        let mut guard = self
+            .slots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for slot in guard.iter_mut() {
+            *slot = None;
+        }
+        self.resident_bytes.store(0, Ordering::Release);
+        self.tensors_repacked.store(0, Ordering::Release);
     }
 
     /// Returns a snapshot of residency and cache reuse telemetry.
@@ -860,9 +879,14 @@ fn open_from_file_inner<I: MemoryInspector>(
     label: &str,
     admission: Option<(Option<usize>, &I)>,
     allow_unprivileged_mlock_eperm: bool,
-    no_mlock: bool,
+    residency_mode: MemoryResidencyMode,
+    memlock_ceiling_override: Option<u64>,
 ) -> Result<OpenedWeights, K3Error> {
     let fd = file.as_raw_fd();
+    let effective_memlock_ceiling = memlock_ceiling_override
+        .map_or(DEFAULT_LIMIT_MEMLOCK_BYTES, |c| {
+            c.min(DEFAULT_LIMIT_MEMLOCK_BYTES)
+        });
 
     // 1. Acquire shared advisory lock flock(LOCK_SH | LOCK_NB) per ADR-040
     // SAFETY: flock on a valid open file descriptor with LOCK_SH | LOCK_NB is non-blocking.
@@ -916,17 +940,21 @@ fn open_from_file_inner<I: MemoryInspector>(
     }
 
     let file_len_u64 = u64::try_from(file_len).unwrap_or(u64::MAX);
-    if !no_mlock && file_len_u64 > DEFAULT_LIMIT_MEMLOCK_BYTES {
+    if residency_mode == MemoryResidencyMode::StrictMlock
+        && file_len_u64 > effective_memlock_ceiling
+    {
         // SAFETY: Releasing the shared lock before returning LimitMEMLOCK refusal.
         unsafe { libc::flock(fd, libc::LOCK_UN) };
         return Err(K3Error::InsufficientLockableMemory {
             required_bytes: file_len_u64,
             weight_bytes: file_len_u64,
             kv_bytes: 0,
-            available_bytes: DEFAULT_LIMIT_MEMLOCK_BYTES,
-            rlimit_memlock_bytes: DEFAULT_LIMIT_MEMLOCK_BYTES,
+            available_bytes: effective_memlock_ceiling,
+            rlimit_memlock_bytes: effective_memlock_ceiling,
         });
     }
+    let must_demand_page = residency_mode == MemoryResidencyMode::ForceMmap
+        || file_len_u64 > effective_memlock_ceiling;
 
     // 3. Map read-only (preferring zero-copy MAP_SHARED with MAP_PRIVATE fallback) without mlock
     //    first so pre-flight capability and admission checks fail before locking RAM.
@@ -972,7 +1000,7 @@ fn open_from_file_inner<I: MemoryInspector>(
     // 4. Detect GGUF vs SafeTensors header, parse container & verify capabilities/admission before mlock
     // SAFETY: raw_ptr is valid for reads up to file_len.
     let slice = unsafe { std::slice::from_raw_parts(raw_ptr, file_len) };
-    let parsed = (|| -> Result<ParsedWeights, K3Error> {
+    let parsed = (|| -> Result<(ParsedWeights, bool), K3Error> {
         let container = ParsedModelContainer::parse(slice)?;
         let format = container.format();
         let metadata = container.metadata().clone();
@@ -980,6 +1008,7 @@ fn open_from_file_inner<I: MemoryInspector>(
             ParsedModelContainer::SafeTensors(_) => load_adjacent_sidecar_config(label),
             ParsedModelContainer::Gguf(_) => None,
         };
+        let mut should_try_mlock = !must_demand_page;
         if let Some((opt_n_ctx, inspector)) = admission {
             let recipe = match &container {
                 ParsedModelContainer::Gguf(gguf) => verify_model_capabilities(gguf)?,
@@ -1000,6 +1029,13 @@ fn open_from_file_inner<I: MemoryInspector>(
                 if meta_ctx > 0 { meta_ctx.min(64) } else { 64 }
             };
             let footprint = if !recipe.requires_kv_cache() && metadata.context_length() == 0 {
+                if residency_mode == MemoryResidencyMode::AutoMmap {
+                    let avail = inspector.available_memory_bytes().unwrap_or(0);
+                    let rlim = inspector.rlimit_memlock_bytes().unwrap_or(0);
+                    should_try_mlock = file_len_u64 <= effective_memlock_ceiling
+                        && (avail == 0 || file_len_u64 <= avail)
+                        && (rlim == 0 || file_len_u64 <= rlim);
+                }
                 MemoryFootprint {
                     weight_bytes: file_len_u64,
                     kv_bytes: 0,
@@ -1010,41 +1046,71 @@ fn open_from_file_inner<I: MemoryInspector>(
                     prefill_scratch_bytes: 0,
                     total_required_bytes: file_len_u64,
                 }
-            } else if no_mlock {
+            } else if must_demand_page {
                 check_demand_paged_admission_with(&metadata, effective_n_ctx, inspector)?
+            } else if residency_mode == MemoryResidencyMode::StrictMlock {
+                let fp = check_memory_admission_with(&metadata, effective_n_ctx, inspector)?;
+                if fp.total_required_bytes > effective_memlock_ceiling {
+                    return Err(K3Error::InsufficientLockableMemory {
+                        required_bytes: fp.total_required_bytes,
+                        weight_bytes: fp.weight_bytes,
+                        kv_bytes: fp.kv_bytes,
+                        available_bytes: inspector.available_memory_bytes().unwrap_or(0),
+                        rlimit_memlock_bytes: effective_memlock_ceiling,
+                    });
+                }
+                fp
             } else {
-                check_memory_admission_with(&metadata, effective_n_ctx, inspector)?
+                // AutoMmap: try locked admission first; fall back to demand-paged zero-copy mmap
+                // when the full model exceeds available RAM, RLIMIT_MEMLOCK, or operator ceiling.
+                match check_memory_admission_with(&metadata, effective_n_ctx, inspector) {
+                    Ok(fp) if fp.total_required_bytes <= effective_memlock_ceiling => {
+                        should_try_mlock = true;
+                        fp
+                    }
+                    Ok(_) | Err(K3Error::InsufficientLockableMemory { .. }) => {
+                        should_try_mlock = false;
+                        check_demand_paged_admission_with(&metadata, effective_n_ctx, inspector)?
+                    }
+                    Err(err) => return Err(err),
+                }
             };
             Ok((
-                format,
-                metadata,
-                Some(recipe),
-                Some(footprint),
-                sidecar_config_json,
+                (
+                    format,
+                    metadata,
+                    Some(recipe),
+                    Some(footprint),
+                    sidecar_config_json,
+                ),
+                should_try_mlock,
             ))
         } else {
-            Ok((format, metadata, None, None, sidecar_config_json))
+            Ok((
+                (format, metadata, None, None, sidecar_config_json),
+                should_try_mlock,
+            ))
         }
     })();
 
-    let (format, metadata, recipe_opt, footprint_opt, sidecar_config_json) = match parsed {
-        Ok(res) => res,
-        Err(err) => {
-            // SAFETY: Unmapping and releasing flock on pre-flight rejection before any mlock.
-            unsafe {
-                libc::munmap(raw_void_ptr, file_len);
-                libc::flock(fd, libc::LOCK_UN);
+    let ((format, metadata, recipe_opt, footprint_opt, sidecar_config_json), should_try_mlock) =
+        match parsed {
+            Ok(res) => res,
+            Err(err) => {
+                // SAFETY: Unmapping and releasing flock on pre-flight rejection before any mlock.
+                unsafe {
+                    libc::munmap(raw_void_ptr, file_len);
+                    libc::flock(fd, libc::LOCK_UN);
+                }
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
+        };
 
     // 5. Best-effort huge page hint and mlock() (ADR-037).
-    //    When `no_mlock` is explicitly requested (CLI demand-paged mode), skip mlock so the kernel
-    //    may freely demand-page mmap'd weights and swap anonymous memory without raising RLIMIT_MEMLOCK.
-    let is_locked = if no_mlock {
-        false
-    } else {
+    //    When `ForceMmap` is requested or `AutoMmap` exceeds lockable/available memory, skip mlock
+    //    so the kernel may freely demand-page mmap'd weights and swap anonymous memory without
+    //    raising RLIMIT_MEMLOCK.
+    let is_locked = if should_try_mlock {
         // SAFETY: raw_void_ptr is a valid mapped memory region of length file_len.
         #[cfg(all(target_os = "linux", not(miri)))]
         unsafe {
@@ -1060,7 +1126,9 @@ fn open_from_file_inner<I: MemoryInspector>(
             true
         } else {
             let last_err = std::io::Error::last_os_error();
-            if allow_unprivileged_mlock_eperm && last_err.raw_os_error() == Some(libc::EPERM) {
+            if residency_mode == MemoryResidencyMode::AutoMmap
+                || (allow_unprivileged_mlock_eperm && last_err.raw_os_error() == Some(libc::EPERM))
+            {
                 false
             } else {
                 let (avail, rlim) = admission.map_or((0, 0), |(_, insp)| {
@@ -1087,11 +1155,13 @@ fn open_from_file_inner<I: MemoryInspector>(
                 });
             }
         }
+    } else {
+        false
     };
 
     let available_bytes = if let Some((_, insp)) = admission {
         insp.available_memory_bytes().unwrap_or(0)
-    } else if no_mlock {
+    } else if !is_locked {
         SystemMemoryInspector::new()
             .available_memory_bytes()
             .unwrap_or(0)
@@ -1174,8 +1244,14 @@ impl LockedModelWeights {
             reason: format!("failed to open model file '{}': {err}", path_ref.display()),
         })?;
         let label = path_ref.display().to_string();
-        let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false, false)?;
+        let (weights, _, _) = open_from_file_inner::<SystemMemoryInspector>(
+            file,
+            &label,
+            None,
+            false,
+            MemoryResidencyMode::StrictMlock,
+            None,
+        )?;
         Ok(weights)
     }
 
@@ -1185,8 +1261,14 @@ impl LockedModelWeights {
     /// # Errors
     /// Same as [`Self::open`].
     pub fn from_file(file: File) -> Result<Self, K3Error> {
-        let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, "<fd>", None, false, false)?;
+        let (weights, _, _) = open_from_file_inner::<SystemMemoryInspector>(
+            file,
+            "<fd>",
+            None,
+            false,
+            MemoryResidencyMode::StrictMlock,
+            None,
+        )?;
         Ok(weights)
     }
 
@@ -1206,6 +1288,18 @@ impl LockedModelWeights {
     /// # Errors
     /// Same as [`Self::open`], except memory-locking limits are bypassed.
     pub fn open_mmap<P: AsRef<Path>>(path: P) -> Result<Self, K3Error> {
+        Self::open_with_residency(path, MemoryResidencyMode::ForceMmap)
+    }
+
+    /// Opens the model file at `path` with the requested [`MemoryResidencyMode`].
+    ///
+    /// # Errors
+    /// Same as [`Self::open`], except `AutoMmap` and `ForceMmap` allow unlocked zero-copy `mmap`
+    /// fallback when memory locking cannot cover the model.
+    pub fn open_with_residency<P: AsRef<Path>>(
+        path: P,
+        mode: MemoryResidencyMode,
+    ) -> Result<Self, K3Error> {
         let path_ref = path.as_ref();
         let file = File::open(path_ref).map_err(|err| K3Error::CapabilityMismatch {
             architecture: "unknown".to_owned(),
@@ -1213,7 +1307,7 @@ impl LockedModelWeights {
         })?;
         let label = path_ref.display().to_string();
         let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false, true)?;
+            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false, mode, None)?;
         Ok(weights)
     }
 
@@ -1222,8 +1316,14 @@ impl LockedModelWeights {
     /// # Errors
     /// Same as [`Self::open_mmap`].
     pub fn from_file_mmap(file: File) -> Result<Self, K3Error> {
-        let (weights, _, _) =
-            open_from_file_inner::<SystemMemoryInspector>(file, "<fd>", None, false, true)?;
+        let (weights, _, _) = open_from_file_inner::<SystemMemoryInspector>(
+            file,
+            "<fd>",
+            None,
+            false,
+            MemoryResidencyMode::ForceMmap,
+            None,
+        )?;
         Ok(weights)
     }
 
@@ -1385,6 +1485,30 @@ impl LockedModelWeights {
         )
     }
 
+    /// Wraps an already-opened [`File`] with full capability verification, admission checks, and
+    /// explicit [`MemoryResidencyMode`] + optional operator `memlock_ceiling_override`.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_options`].
+    pub fn from_file_with_residency<I: MemoryInspector>(
+        file: File,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::from_file_with_admission_labeled_residency(
+            file,
+            "<fd>",
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            residency_mode,
+            memlock_ceiling_override,
+        )
+    }
+
     /// Labeled internal constructor with explicit `no_mlock` demand-paged mode control.
     #[doc(hidden)]
     pub fn from_file_with_admission_labeled_options<I: MemoryInspector>(
@@ -1405,20 +1529,24 @@ impl LockedModelWeights {
         )
     }
 
-    fn from_file_with_admission_labeled_mode<I: MemoryInspector>(
+    /// Labeled internal constructor with explicit [`MemoryResidencyMode`] and optional memlock ceiling override.
+    #[doc(hidden)]
+    pub fn from_file_with_admission_labeled_residency<I: MemoryInspector>(
         file: File,
         label: &str,
         n_ctx: Option<usize>,
         inspector: &I,
         allow_unprivileged_mlock_eperm: bool,
-        no_mlock: bool,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
     ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
         let (weights, recipe_opt, footprint_opt) = open_from_file_inner(
             file,
             label,
             Some((n_ctx, inspector)),
             allow_unprivileged_mlock_eperm,
-            no_mlock,
+            residency_mode,
+            memlock_ceiling_override,
         )?;
         let recipe = recipe_opt.ok_or_else(|| K3Error::CapabilityMismatch {
             architecture: weights.metadata.architecture().to_owned(),
@@ -1429,6 +1557,63 @@ impl LockedModelWeights {
             reason: "internal admission error: missing MemoryFootprint".to_owned(),
         })?;
         Ok((weights, recipe, footprint))
+    }
+
+    fn from_file_with_admission_labeled_mode<I: MemoryInspector>(
+        file: File,
+        label: &str,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        let residency_mode = if no_mlock {
+            MemoryResidencyMode::ForceMmap
+        } else {
+            MemoryResidencyMode::StrictMlock
+        };
+        Self::from_file_with_admission_labeled_residency(
+            file,
+            label,
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            residency_mode,
+            None,
+        )
+    }
+
+    /// Dynamically unlocks an `mlock`-pinned weight mapping into zero-copy demand-paged `mmap`
+    /// mode and recomputes its [`MmapPagingPlan`] for the updated `available_bytes` and
+    /// `anon_reserve_bytes` budget.
+    pub fn unlock_to_demand_paged_mmap(
+        &mut self,
+        available_bytes: u64,
+        anon_reserve_bytes: u64,
+    ) -> bool {
+        if self.is_locked {
+            // SAFETY: self.ptr was mapped with length self.len and remains valid while self is alive.
+            #[cfg(not(miri))]
+            unsafe {
+                libc::munlock(self.ptr.cast::<libc::c_void>(), self.len);
+            }
+            self.is_locked = false;
+        }
+        self.paging_plan = MmapPagingPlan::compute(
+            &self.metadata,
+            self.len,
+            system_page_size(),
+            available_bytes,
+            anon_reserve_bytes,
+            false,
+        );
+        #[cfg(not(miri))]
+        apply_initial_paging_hints(self.ptr, self.len, &self.paging_plan);
+        if self.paging_plan.is_oversized {
+            self.repack_store.downgrade_and_evict();
+            let _ = self.reclaim_streaming_tail_pages();
+        }
+        true
     }
 
     /// Returns `true` if pages are locked into physical RAM via `mlock`.
