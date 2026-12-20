@@ -3117,3 +3117,100 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+/// Multi-shard `SafeTensors` weight pool backed by [`jero_core::ShardedSafeTensorsIndex`] and
+/// individual [`LockedModelWeights`] shard mappings holding `flock(LOCK_SH)` + optional `mlock` (`#302`).
+#[derive(Debug)]
+pub struct ShardedLockedModelWeights {
+    index: jero_core::ShardedSafeTensorsIndex,
+    shards: BTreeMap<String, LockedModelWeights>,
+    total_weight_bytes: usize,
+}
+
+impl ShardedLockedModelWeights {
+    /// Opens and validates all `SafeTensors` shards referenced by `index_path` under `inspector`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] if the index JSON is invalid, any shard escapes the base directory, or
+    /// memory admission refuses a shard.
+    pub fn open_index_with_options<P: AsRef<Path>, I: MemoryInspector>(
+        index_path: P,
+        n_ctx: usize,
+        inspector: &I,
+        no_mlock: bool,
+    ) -> Result<Self, K3Error> {
+        let idx_path = index_path.as_ref();
+        let bytes = std::fs::read(idx_path).map_err(|err| K3Error::CapabilityMismatch {
+            architecture: "safetensors_sharded".to_owned(),
+            reason: format!(
+                "failed to read sharded SafeTensors index '{}': {err}",
+                idx_path.display()
+            ),
+        })?;
+        let index = jero_core::ShardedSafeTensorsIndex::from_json_bytes(&bytes)?;
+        let base_dir = idx_path.parent().unwrap_or_else(|| Path::new("."));
+        index.validate_shard_dir(base_dir)?;
+
+        let mut shards = BTreeMap::new();
+        let mut total_weight_bytes = 0_usize;
+        for shard_name in index.shards() {
+            let shard_path = base_dir.join(shard_name);
+            let (locked, _recipe, _fp) =
+                LockedModelWeights::open_with_options(&shard_path, n_ctx, inspector, no_mlock)?;
+            total_weight_bytes = total_weight_bytes.saturating_add(locked.total_weight_bytes());
+            shards.insert(shard_name.clone(), locked);
+        }
+        Ok(Self {
+            index,
+            shards,
+            total_weight_bytes,
+        })
+    }
+
+    /// Returns the parsed [`jero_core::ShardedSafeTensorsIndex`].
+    #[must_use]
+    pub const fn index(&self) -> &jero_core::ShardedSafeTensorsIndex {
+        &self.index
+    }
+
+    /// Returns the count of locked shard files backing this weight pool.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+}
+
+impl ModelWeights for ShardedLockedModelWeights {
+    fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+        let shard_name =
+            self.index
+                .shard_for_tensor(name)
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: name.to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: 0,
+                    reason: format!("tensor '{name}' not found in sharded SafeTensors index"),
+                })?;
+        let shard = self
+            .shards
+            .get(shard_name)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: name.to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: 0,
+                reason: format!("shard '{shard_name}' not loaded"),
+            })?;
+        shard.tensor(name)
+    }
+
+    fn tensor_count(&self) -> usize {
+        self.index.tensor_count()
+    }
+
+    fn total_weight_bytes(&self) -> usize {
+        self.total_weight_bytes
+    }
+}

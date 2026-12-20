@@ -544,6 +544,7 @@ impl RecipeRegistry {
     /// Minor versions (such as `"qwen3"` vs `"qwen3.8"`) are treated as distinct algorithms
     /// per ADR-023 and must be registered separately.
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn find_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
         #[cfg(feature = "jero-arch-synthetic")]
         if architecture == "synthetic" {
@@ -641,6 +642,78 @@ impl RecipeRegistry {
             static WHISPER: jero_arch_whisper::WhisperRecipe =
                 jero_arch_whisper::WhisperRecipe::new();
             return Some(&WHISPER);
+        }
+
+        #[cfg(feature = "jero-arch-speech")]
+        if let Some(recipe) = match architecture {
+            "kokoro" => {
+                static KOKORO: crate::speech::KokoroStyleTtsRecipe =
+                    crate::speech::KokoroStyleTtsRecipe::new();
+                Some(&KOKORO as &'static dyn ArchRecipe)
+            }
+            "vits" | "piper" => {
+                static VITS: crate::speech::VitsPiperRecipe = crate::speech::VitsPiperRecipe::new();
+                Some(&VITS as &'static dyn ArchRecipe)
+            }
+            "outetts" | "orpheus" => {
+                static RVQ_TTS: crate::speech::RvqAudioTtsRecipe =
+                    crate::speech::RvqAudioTtsRecipe::new();
+                Some(&RVQ_TTS as &'static dyn ArchRecipe)
+            }
+            _ => None,
+        } {
+            return Some(recipe);
+        }
+
+        #[cfg(feature = "jero-arch-audio")]
+        if let Some(recipe) = match architecture {
+            "stable-audio" => {
+                static STABLE_AUDIO: crate::audio_gen::StableAudioFlowRecipe =
+                    crate::audio_gen::StableAudioFlowRecipe::new();
+                Some(&STABLE_AUDIO as &'static dyn ArchRecipe)
+            }
+            "musicgen" => {
+                static MUSICGEN: crate::audio_gen::MusicGenDelayPatternRecipe =
+                    crate::audio_gen::MusicGenDelayPatternRecipe::new();
+                Some(&MUSICGEN as &'static dyn ArchRecipe)
+            }
+            _ => None,
+        } {
+            return Some(recipe);
+        }
+
+        #[cfg(feature = "jero-arch-graphic")]
+        if let Some(recipe) = match architecture {
+            "sana" => {
+                static SANA: crate::graphic::SanaDiTRecipe = crate::graphic::SanaDiTRecipe;
+                Some(&SANA as &'static dyn ArchRecipe)
+            }
+            "flux1-schnell" => {
+                static FLUX: crate::graphic::FluxSchnellRecipe = crate::graphic::FluxSchnellRecipe;
+                Some(&FLUX as &'static dyn ArchRecipe)
+            }
+            "sdxl-turbo" => {
+                static SDXL: crate::graphic::SdxlTurboRecipe = crate::graphic::SdxlTurboRecipe;
+                Some(&SDXL as &'static dyn ArchRecipe)
+            }
+            _ => None,
+        } {
+            return Some(recipe);
+        }
+
+        #[cfg(feature = "jero-arch-video")]
+        if let Some(recipe) = match architecture {
+            "wan2.1" => {
+                static WAN21: crate::video::Wan21VideoRecipe = crate::video::Wan21VideoRecipe;
+                Some(&WAN21 as &'static dyn ArchRecipe)
+            }
+            "ltx-video" => {
+                static LTX: crate::video::LtxVideoRecipe = crate::video::LtxVideoRecipe;
+                Some(&LTX as &'static dyn ArchRecipe)
+            }
+            _ => None,
+        } {
+            return Some(recipe);
         }
 
         let _ = architecture;

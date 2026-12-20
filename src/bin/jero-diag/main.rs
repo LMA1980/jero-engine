@@ -123,6 +123,12 @@ pub struct DiagConfig {
     pub synthetic_matrix: bool,
     /// Path to export deterministic differential parity report JSON (`--dump-parity <path>`).
     pub dump_parity: Option<String>,
+    /// Path to export deterministic media synthesis parity report JSON (`--dump-media-parity <path>`).
+    pub dump_media_parity: Option<String>,
+    /// Media pipeline selector for `--dump-media-parity` (`audio`, `music`, `image`, `svg`, `video`, `glb`).
+    pub media_kind: Option<String>,
+    /// Optional fixed PRNG seed for deterministic media parity runs (`--seed <u64>`).
+    pub seed: Option<u64>,
     /// Skip family chat-template framing and tokenize the raw prompt verbatim (`--raw-prompt`).
     pub raw_prompt: bool,
     /// Continue decoding past EOS/EOT stop tokens until `max_tokens` (`--ignore-eos`).
@@ -399,6 +405,32 @@ impl DiagConfig {
                     }
                     config.dump_parity = Some(path);
                 }
+                "--dump-media-parity" => {
+                    let path = args.next().ok_or_else(|| {
+                        "--dump-media-parity requires an output JSON file path".to_owned()
+                    })?;
+                    if path.trim().is_empty() {
+                        return Err(
+                            "--dump-media-parity requires a non-empty output file path".to_owned()
+                        );
+                    }
+                    config.dump_media_parity = Some(path);
+                }
+                "--media-kind" => {
+                    let kind = args.next().ok_or_else(|| {
+                        "--media-kind requires 'audio', 'music', 'image', 'svg', 'video', or 'glb'".to_owned()
+                    })?;
+                    config.media_kind = Some(kind);
+                }
+                "--seed" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| "--seed requires an integer seed".to_owned())?;
+                    let seed = val
+                        .parse::<u64>()
+                        .map_err(|_| format!("invalid --seed '{val}'"))?;
+                    config.seed = Some(seed);
+                }
                 "--raw-prompt" => {
                     config.raw_prompt = true;
                 }
@@ -662,6 +694,9 @@ fn print_usage() {
                --json             Emit structured machine-readable JSON report\n  \
                --export-profile <path> Export structured CostProfile JSON to file\n  \
                --dump-parity <path> Export top-k prefill logits & greedy token parity JSON\n  \
+               --dump-media-parity <path> Export deterministic SHA-256/SNR/PSNR media parity JSON\n  \
+               --media-kind <k>   Media kind for --dump-media-parity ('audio', 'music', 'image', 'svg', 'video', 'glb')\n  \
+               --seed <u64>       Fixed deterministic PRNG seed for media parity runs\n  \
                --eval-suite       Run built-in 5-pillar open-source evaluation benchmark suite\n  \
                --eval-dataset <path> Override 5-pillar suite dataset with custom JSON\n  \
                --reference-baseline <path> Compare 5-pillar accuracy/perplexity against baseline JSON\n  \
@@ -1687,6 +1722,9 @@ pub fn run_diagnostic_session<W: Write>(config: &DiagConfig, out: W) -> Result<(
     if config.dump_parity.is_some() {
         let _ = parity::run_parity_dump(config, out)?;
         Ok(())
+    } else if config.dump_media_parity.is_some() {
+        let _ = parity::run_media_parity_dump(config, out)?;
+        Ok(())
     } else if config.serve_openai.is_some() {
         serve::run_ephemeral_openai_server(config, out)
     } else if !config.rerank_docs.is_empty() {
@@ -1718,8 +1756,11 @@ fn main() -> ExitCode {
         }
     };
 
-    if !config.synthetic_matrix && config.model_path.is_none() {
-        eprintln!("[error] missing required argument: --model <path> (or --synthetic-matrix)");
+    if !config.synthetic_matrix && config.dump_media_parity.is_none() && config.model_path.is_none()
+    {
+        eprintln!(
+            "[error] missing required argument: --model <path> (or --synthetic-matrix / --dump-media-parity)"
+        );
         eprintln!("Run 'k3-diag --help' for usage instructions.");
         return ExitCode::from(2);
     }
@@ -1932,6 +1973,9 @@ mod tests {
             max_requests: None,
             synthetic_matrix: false,
             dump_parity: None,
+            dump_media_parity: None,
+            media_kind: None,
+            seed: None,
             raw_prompt: false,
             ignore_eos: false,
             rerank_docs: Vec::new(),
@@ -1987,6 +2031,9 @@ mod tests {
             max_requests: None,
             synthetic_matrix: false,
             dump_parity: None,
+            dump_media_parity: None,
+            media_kind: None,
+            seed: None,
             raw_prompt: false,
             ignore_eos: false,
             rerank_docs: Vec::new(),

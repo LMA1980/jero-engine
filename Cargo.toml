@@ -80,6 +80,11 @@ default = [
     "jero-arch-machine",
     "jero-arch-vision",
     "jero-arch-whisper",
+    "jero-arch-speech",
+    "jero-arch-audio",
+    "jero-arch-graphic",
+    "jero-arch-video",
+    "jero-arch-3d",
     "jero-kernels-rvv",
 ]
 # In-process architecture recipe and compute kernel feature gates (ADR-024)
@@ -93,6 +98,12 @@ jero-arch-ssm = ["dep:jero-arch-ssm", "jero-kernels-rvv"]
 jero-arch-machine = ["dep:jero-arch-machine"]
 jero-arch-vision = ["dep:jero-arch-vision"]
 jero-arch-whisper = ["dep:jero-arch-whisper"]
+# Modular extraction boundaries for M12 generative media recipes
+jero-arch-speech = ["jero-kernels-rvv"]
+jero-arch-audio = ["jero-kernels-rvv"]
+jero-arch-graphic = ["jero-kernels-rvv"]
+jero-arch-video = ["jero-kernels-rvv"]
+jero-arch-3d = ["jero-kernels-rvv"]
 jero-arch-llama = ["dep:jero-arch-llama"]
 jero-arch-mistral = ["dep:jero-arch-mistral"]
 jero-arch-modernbert = ["jero-arch-encoder"]
@@ -128,6 +139,11 @@ arch-ssm = ["jero-arch-ssm"]
 arch-machine = ["jero-arch-machine"]
 arch-vision = ["jero-arch-vision"]
 arch-whisper = ["jero-arch-whisper"]
+arch-speech = ["jero-arch-speech"]
+arch-audio = ["jero-arch-audio"]
+arch-graphic = ["jero-arch-graphic"]
+arch-video = ["jero-arch-video"]
+arch-3d = ["jero-arch-3d"]
 arch-llama = ["jero-arch-llama"]
 arch-mistral = ["jero-arch-mistral"]
 arch-modernbert = ["jero-arch-modernbert"]
