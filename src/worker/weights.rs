@@ -16,18 +16,20 @@ use jero_core::{ArchRecipe, K3Error, ModelMetadata, ModelWeights, TensorView};
 use crate::affinity::WorkerPool;
 use crate::kv::SingleSlotKvArena;
 use crate::memory::{
-    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_memory_admission_with,
+    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_demand_paged_admission_with,
+    check_memory_admission_with,
 };
 use crate::weights::{LockedModelWeights, ModelView, RepackSummary};
 
 use super::error::WorkerError;
 
-/// Admitted, read-only memory-mapped, and locked GGUF model weights for `jero-engine`.
+/// Admitted, read-only memory-mapped, and locked (or demand-paged `--no-mlock`/`--mmap`) model weights for `jero-engine`.
 #[derive(Debug)]
 pub struct LockedWeights {
     inner: LockedModelWeights,
     recipe: Box<dyn ArchRecipe>,
     footprint: MemoryFootprint,
+    no_mlock: bool,
 }
 
 impl LockedWeights {
@@ -42,7 +44,19 @@ impl LockedWeights {
     ///   admitted footprint exceeds RAM/RLIMIT_MEMLOCK headroom, or `mlock` fails with `ENOMEM`.
     /// - Returns [`WorkerError::TensorBoundsError`] (exit 14) if GGUF header/tensor descriptors are malformed.
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, WorkerError> {
-        Self::open_with_admission(path, None, &SystemMemoryInspector::new())
+        Self::open_with_options(path, false)
+    }
+
+    /// Opens a model file at `path` with optional zero-copy demand-paged `mmap` mode (`no_mlock`).
+    ///
+    /// When `no_mlock` is `false`, behavior is strictly fail-closed per ADR-037.
+    /// When `no_mlock` is `true`, skips the 28 GiB file-size cap and `mlock()` so models larger
+    /// than available free memory stream directly from the kernel page cache.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`], except memory-locking limits are bypassed when `no_mlock` is `true`.
+    pub fn open_with_options<P: AsRef<Path>>(path: P, no_mlock: bool) -> Result<Self, WorkerError> {
+        Self::open_with_admission_and_options(path, None, &SystemMemoryInspector::new(), no_mlock)
     }
 
     /// Opens a GGUF model file at `path` with explicit context window `n_ctx` and memory `inspector`.
@@ -53,6 +67,20 @@ impl LockedWeights {
         path: P,
         n_ctx: Option<usize>,
         inspector: &I,
+    ) -> Result<Self, WorkerError> {
+        Self::open_with_admission_and_options(path, n_ctx, inspector, false)
+    }
+
+    /// Opens a model file at `path` with explicit context window `n_ctx`, memory `inspector`,
+    /// and optional zero-copy demand-paged `mmap` mode (`no_mlock`).
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_options`].
+    pub fn open_with_admission_and_options<P: AsRef<Path>, I: MemoryInspector>(
+        path: P,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        no_mlock: bool,
     ) -> Result<Self, WorkerError> {
         let p = path.as_ref();
         if !p.exists() {
@@ -69,7 +97,13 @@ impl LockedWeights {
             ))
         })?;
 
-        Self::from_file_with_label(file, &p.display().to_string(), n_ctx, inspector)
+        Self::from_file_with_label_options(
+            file,
+            &p.display().to_string(),
+            n_ctx,
+            inspector,
+            no_mlock,
+        )
     }
 
     /// Admits an `SCM_RIGHTS` / `memfd_create` [`OwnedFd`] through GGUF header/tensor validation,
@@ -91,7 +125,27 @@ impl LockedWeights {
         n_ctx: Option<usize>,
         inspector: &I,
     ) -> Result<Self, WorkerError> {
-        Self::from_file_with_label(File::from(fd), "<scm_rights_fd>", n_ctx, inspector)
+        Self::from_fd_with_options(fd, n_ctx, inspector, false)
+    }
+
+    /// Admits an `SCM_RIGHTS` / `memfd_create` [`OwnedFd`] using explicit `n_ctx`, `inspector`,
+    /// and optional zero-copy demand-paged `mmap` mode (`no_mlock`).
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_options`].
+    pub fn from_fd_with_options<I: MemoryInspector>(
+        fd: OwnedFd,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        no_mlock: bool,
+    ) -> Result<Self, WorkerError> {
+        Self::from_file_with_label_options(
+            File::from(fd),
+            "<scm_rights_fd>",
+            n_ctx,
+            inspector,
+            no_mlock,
+        )
     }
 
     /// Admits an `SCM_RIGHTS` / `memfd_create` [`OwnedFd`] and instantiates the corresponding
@@ -104,16 +158,31 @@ impl LockedWeights {
         n_ctx: usize,
         inspector: &I,
     ) -> Result<(Self, SingleSlotKvArena), WorkerError> {
-        let weights = Self::from_fd_with_admission(fd, Some(n_ctx), inspector)?;
+        Self::from_fd_and_instantiate_with_options(fd, n_ctx, inspector, false)
+    }
+
+    /// Admits an `SCM_RIGHTS` / `memfd_create` [`OwnedFd`] with optional `no_mlock` demand-paged
+    /// mode and instantiates the corresponding [`SingleSlotKvArena`] sized for `n_ctx`.
+    ///
+    /// # Errors
+    /// Same as [`Self::from_fd_with_options`] plus [`SingleSlotKvArena`] bounds errors.
+    pub fn from_fd_and_instantiate_with_options<I: MemoryInspector>(
+        fd: OwnedFd,
+        n_ctx: usize,
+        inspector: &I,
+        no_mlock: bool,
+    ) -> Result<(Self, SingleSlotKvArena), WorkerError> {
+        let weights = Self::from_fd_with_options(fd, Some(n_ctx), inspector, no_mlock)?;
         let kv_arena = weights.instantiate_kv_arena_with(n_ctx, inspector)?;
         Ok((weights, kv_arena))
     }
 
-    fn from_file_with_label<I: MemoryInspector>(
+    fn from_file_with_label_options<I: MemoryInspector>(
         file: File,
         label: &str,
         n_ctx: Option<usize>,
         inspector: &I,
+        no_mlock: bool,
     ) -> Result<Self, WorkerError> {
         let metadata = file.metadata().map_err(|e| {
             WorkerError::ResourceExhausted(format!(
@@ -128,20 +197,22 @@ impl LockedWeights {
             )));
         }
 
-        if file_len > DEFAULT_LIMIT_MEMLOCK_BYTES {
+        if !no_mlock && file_len > DEFAULT_LIMIT_MEMLOCK_BYTES {
             return Err(WorkerError::InsufficientLockableMemory(format!(
                 "model weight size ({file_len} bytes) exceeds operator LimitMEMLOCK bound ({DEFAULT_LIMIT_MEMLOCK_BYTES} bytes)"
             )));
         }
 
-        let (inner, recipe, footprint) = LockedModelWeights::from_file_with_admission_labeled(
-            file, label, n_ctx, inspector, true,
-        )?;
+        let (inner, recipe, footprint) =
+            LockedModelWeights::from_file_with_admission_labeled_options(
+                file, label, n_ctx, inspector, true, no_mlock,
+            )?;
 
         Ok(Self {
             inner,
             recipe,
             footprint,
+            no_mlock,
         })
     }
 
@@ -165,8 +236,17 @@ impl LockedWeights {
         n_ctx: usize,
         inspector: &I,
     ) -> Result<SingleSlotKvArena, WorkerError> {
-        let _ = check_memory_admission_with(self.inner.metadata(), n_ctx, inspector)?;
-        Ok(SingleSlotKvArena::new(self.inner.metadata(), n_ctx)?)
+        if self.no_mlock {
+            let _ = check_demand_paged_admission_with(self.inner.metadata(), n_ctx, inspector)?;
+            Ok(SingleSlotKvArena::new_with_mlock(
+                self.inner.metadata(),
+                n_ctx,
+                false,
+            )?)
+        } else {
+            let _ = check_memory_admission_with(self.inner.metadata(), n_ctx, inspector)?;
+            Ok(SingleSlotKvArena::new(self.inner.metadata(), n_ctx)?)
+        }
     }
 
     /// Returns mapped length of model weights in bytes.
@@ -185,6 +265,42 @@ impl LockedWeights {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.inner.is_locked()
+    }
+
+    /// Returns `true` if the backing file was mapped with zero-copy `MAP_SHARED`.
+    #[must_use]
+    pub const fn is_shared_mmap(&self) -> bool {
+        self.inner.is_shared_mmap()
+    }
+
+    /// Returns `true` when the mapped file exceeded available RAM at load time (unlocked mode).
+    #[must_use]
+    pub const fn is_oversized_mmap(&self) -> bool {
+        self.inner.is_oversized_mmap()
+    }
+
+    /// Returns the hot page-cache working-set budget in bytes for oversized `mmap` mode.
+    #[must_use]
+    pub const fn hot_cache_budget_bytes(&self) -> u64 {
+        self.inner.hot_cache_budget_bytes()
+    }
+
+    /// Returns the total byte length of page-aligned streaming tail spans eligible for eviction.
+    #[must_use]
+    pub const fn evictable_tail_bytes(&self) -> usize {
+        self.inner.evictable_tail_bytes()
+    }
+
+    /// Returns the number of streaming tail page reclamation passes executed on this mapping.
+    #[must_use]
+    pub fn tail_reclaim_count(&self) -> usize {
+        self.inner.tail_reclaim_count()
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages beyond the hot working-set budget.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        self.inner.reclaim_streaming_tail_pages()
     }
 
     /// Returns byte slice view of mapped weights.
@@ -429,5 +545,58 @@ mod tests {
         );
         assert_eq!(err.status_code(), StatusCode::InsufficientLockableMemory);
         assert_eq!(err.exit_code(), 11);
+    }
+
+    #[test]
+    #[cfg(feature = "jero-arch-synthetic")]
+    #[cfg_attr(miri, ignore)]
+    fn test_locked_weights_open_with_options_oversized_and_default_fails_closed() {
+        let mut gguf_bytes = create_synthetic_gguf_v3("synthetic", 32, &[]);
+        // Compute tight RAM budget sufficient for anonymous KV + scratch, then pad file past it.
+        let fp = crate::memory::calculate_footprint(
+            jero_core::GgufFile::parse(&gguf_bytes)
+                .expect("parse temp gguf")
+                .metadata(),
+            64,
+        )
+        .expect("footprint");
+        let tight_avail = fp
+            .kv_bytes
+            .saturating_add(fp.prefill_scratch_bytes as u64)
+            .saturating_add(4096);
+        let pad_len = usize::try_from(tight_avail).unwrap().saturating_add(65_536);
+        gguf_bytes.resize(gguf_bytes.len().max(pad_len), 0);
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "k3_worker_oversized_mmap_{}_{ts}.gguf",
+            std::process::id()
+        ));
+        std::fs::write(&path, &gguf_bytes).expect("write temp gguf");
+
+        let tight = MockMemoryInspector::new(tight_avail, 128);
+        assert!(tight_avail < u64::try_from(gguf_bytes.len()).unwrap());
+
+        // Default locked mode must still fail closed with exit code 11 (ADR-037).
+        let err = LockedWeights::open_with_admission(&path, Some(64), &tight)
+            .expect_err("default locked mode must reject oversized weights");
+        assert!(matches!(err, WorkerError::InsufficientLockableMemory(_)));
+        assert_eq!(err.exit_code(), 11);
+
+        // Zero-copy mmap mode (--no-mlock / --mmap) succeeds and instantiates an unlocked KV arena.
+        let weights = LockedWeights::open_with_admission_and_options(&path, Some(64), &tight, true)
+            .expect("demand-paged mode must admit oversized model");
+        assert!(!weights.is_locked());
+        assert!(weights.is_shared_mmap());
+        assert!(weights.is_oversized_mmap());
+        let kv = weights
+            .instantiate_kv_arena_with(64, &tight)
+            .expect("unlocked KV arena must succeed when anonymous KV fits");
+        assert!(!kv.is_locked());
+
+        drop(kv);
+        drop(weights);
+        let _ = std::fs::remove_file(&path);
     }
 }

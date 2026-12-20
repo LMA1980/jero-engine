@@ -1750,6 +1750,103 @@ pub fn check_memory_admission_for_weight_bytes<I: MemoryInspector>(
     check_footprint_against_inspector(footprint, inspector)
 }
 
+fn check_demand_paged_footprint_against_inspector<I: MemoryInspector>(
+    mut footprint: MemoryFootprint,
+    inspector: &I,
+) -> Result<MemoryFootprint, K3Error> {
+    let available_bytes = inspector.available_memory_bytes().unwrap_or(0);
+    let rlimit_memlock_bytes = inspector.rlimit_memlock_bytes().unwrap_or(0);
+
+    // File-backed read-only mmap weights page directly from storage and are never checked
+    // against RLIMIT_MEMLOCK or available RAM for admission refusal. Only anonymous RAM
+    // (KV cache + bounded prefill scratch) must fit when available_bytes is known (> 0).
+    let anon_required_bytes = footprint
+        .kv_bytes
+        .saturating_add(footprint.prefill_scratch_bytes as u64);
+    if available_bytes > 0 && anon_required_bytes > available_bytes {
+        return Err(K3Error::InsufficientLockableMemory {
+            required_bytes: anon_required_bytes,
+            weight_bytes: footprint.weight_bytes,
+            kv_bytes: footprint.kv_bytes,
+            available_bytes,
+            rlimit_memlock_bytes,
+        });
+    }
+
+    // Downgrade optional eager heap weight repacking whenever memory telemetry is absent
+    // or the total resident footprint including the repack arena exceeds available RAM.
+    if (available_bytes == 0 || footprint.total_with_repack_bytes() > available_bytes)
+        && footprint.repack_arena_bytes > 0
+    {
+        footprint.repack_arena_bytes = 0;
+        footprint.eager_repack_enabled = false;
+    }
+
+    Ok(footprint)
+}
+
+/// Verifies pre-flight demand-paged (`mmap`, unlocked) admission using [`SystemMemoryInspector`].
+///
+/// File-backed model weight bytes are excluded from `RLIMIT_MEMLOCK` and available-RAM refusal
+/// so models larger than available free memory may execute via zero-copy `mmap`, while anonymous
+/// KV cache and bounded prefill scratch must fit within `MemAvailable` when known (`> 0`).
+///
+/// # Errors
+///
+/// Returns [`K3Error::InsufficientLockableMemory`] if required anonymous KV/scratch memory exceeds
+/// available RAM, or [`K3Error::ContextLengthExceeded`] / [`K3Error::CapabilityMismatch`] on
+/// invalid context bounds.
+pub fn check_demand_paged_admission(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+) -> Result<MemoryFootprint, K3Error> {
+    check_demand_paged_admission_with(metadata, n_ctx, &SystemMemoryInspector::new())
+}
+
+/// Verifies pre-flight demand-paged (`mmap`, unlocked) admission using a custom [`MemoryInspector`].
+///
+/// # Errors
+///
+/// Same as [`check_demand_paged_admission`].
+pub fn check_demand_paged_admission_with<I: MemoryInspector>(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+    inspector: &I,
+) -> Result<MemoryFootprint, K3Error> {
+    check_demand_paged_admission_with_slots(metadata, n_ctx, 1, inspector)
+}
+
+/// Verifies pre-flight demand-paged (`mmap`, unlocked) admission across `active_slots` concurrency slots.
+///
+/// # Errors
+///
+/// Same as [`check_demand_paged_admission`].
+pub fn check_demand_paged_admission_with_slots<I: MemoryInspector>(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+    active_slots: usize,
+    inspector: &I,
+) -> Result<MemoryFootprint, K3Error> {
+    let footprint = calculate_footprint_with_slots(metadata, n_ctx, active_slots)?;
+    check_demand_paged_footprint_against_inspector(footprint, inspector)
+}
+
+/// Verifies pre-flight demand-paged (`mmap`, unlocked) admission using an explicit raw weight size
+/// override (for validating oversized model profiles without materializing multi-GiB files).
+///
+/// # Errors
+///
+/// Same as [`check_demand_paged_admission`].
+pub fn check_demand_paged_admission_for_weight_bytes<I: MemoryInspector>(
+    metadata: &ModelMetadata,
+    weight_bytes_raw: usize,
+    n_ctx: usize,
+    inspector: &I,
+) -> Result<MemoryFootprint, K3Error> {
+    let footprint = calculate_footprint_inner(metadata, weight_bytes_raw, n_ctx, 1)?;
+    check_demand_paged_footprint_against_inspector(footprint, inspector)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2288,5 +2385,61 @@ mod tests {
         let ink_fp = estimate_footprint(ink_gguf.metadata(), 64).expect("inkling2_loop footprint");
         // 4 physical + 2 extra passes * 2 core = 8 slots -> page-aligned >= 8 * 64 * 2 * 2 * 16 * 4 bytes.
         assert!(ink_fp.kv_bytes >= u64::try_from(8 * 64 * 2 * 2 * 16 * size_of::<f32>()).unwrap());
+    }
+
+    #[test]
+    fn test_demand_paged_admission_oversized_weights_and_kv_bounds() {
+        let tensor_specs = [
+            ("blk.0.attn_q.weight", QuantType::Q8_0, &[256, 256][..]),
+            ("blk.0.attn_k.weight", QuantType::Q8_0, &[256, 256][..]),
+            ("output_norm.weight", QuantType::F32, &[256][..]),
+        ];
+        let bytes = create_synthetic_gguf_v3("llama", 32, &tensor_specs);
+        let gguf = GgufFile::parse(&bytes).expect("parse llama gguf");
+        let meta = gguf.metadata();
+        let base_fp = calculate_footprint(meta, 64).expect("base footprint");
+        let anon_needed = base_fp
+            .kv_bytes
+            .saturating_add(base_fp.prefill_scratch_bytes as u64);
+
+        // 1. Oversized weight override (> 28 GiB) admitted when anonymous KV + scratch fits in available RAM.
+        let Ok(oversized_weight_bytes) = usize::try_from(36_u64 * 1024 * 1024 * 1024) else {
+            return;
+        };
+        let constrained_ram = anon_needed.saturating_add(4 * 1024 * 1024);
+        let small_rlimit = 64 * 1024_u64;
+        let inspector = MockMemoryInspector::new(constrained_ram, small_rlimit);
+        let admitted = check_demand_paged_admission_for_weight_bytes(
+            meta,
+            oversized_weight_bytes,
+            64,
+            &inspector,
+        )
+        .expect("demand-paged mode must admit weights exceeding RAM and 28 GiB RLIMIT_MEMLOCK");
+        assert!(!admitted.eager_repack_enabled);
+        assert_eq!(admitted.repack_arena_bytes, 0);
+        assert_eq!(admitted.weight_bytes, oversized_weight_bytes as u64);
+
+        // 2. Default locked admission still refuses the same oversized profile (ADR-037).
+        let locked_err =
+            check_memory_admission_for_weight_bytes(meta, oversized_weight_bytes, 64, &inspector)
+                .expect_err("locked admission must still reject oversized weights");
+        assert!(matches!(
+            locked_err,
+            K3Error::InsufficientLockableMemory { .. }
+        ));
+
+        // 3. Demand-paged admission fails closed when anonymous KV + scratch exceeds known available RAM.
+        let too_small = MockMemoryInspector::new(anon_needed.saturating_sub(1), small_rlimit);
+        let kv_err = check_demand_paged_admission_with(meta, 64, &too_small)
+            .expect_err("demand-paged admission must reject KV + scratch exceeding available RAM");
+        assert!(matches!(kv_err, K3Error::InsufficientLockableMemory { .. }));
+
+        // 4. Zero available_bytes (unknown/synthetic telemetry) passes while disabling eager repack.
+        let zero_insp = MockMemoryInspector::new(0, 0);
+        let unknown_admitted = check_demand_paged_admission_with(meta, 64, &zero_insp)
+            .expect("available_bytes == 0 must not refuse demand-paged admission");
+        assert!(!unknown_admitted.eager_repack_enabled);
+        assert_eq!(unknown_admitted.repack_arena_bytes, 0);
     }
 }

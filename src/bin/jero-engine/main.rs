@@ -156,8 +156,8 @@ async fn main() -> ExitCode {
         return ExitCode::from(e.exit_code() as u8);
     }
 
-    // 2. Open and lock model weights read-only
-    let weights = match LockedWeights::open(&config.model_path) {
+    // 2. Open and lock (or zero-copy demand-page with --no-mlock / --mmap) model weights read-only
+    let weights = match LockedWeights::open_with_options(&config.model_path, config.no_mlock) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("[jero-engine error] failed to load model weights: {e}");
@@ -167,9 +167,11 @@ async fn main() -> ExitCode {
 
     if config.verbose {
         eprintln!(
-            "[jero-engine] model weights mapped successfully: {} bytes (mlocked: {})",
+            "[jero-engine] model weights mapped successfully: {} bytes (mlocked: {}, shared_mmap: {}, oversized_mmap: {})",
             weights.len(),
-            weights.is_locked()
+            weights.is_locked(),
+            weights.is_shared_mmap(),
+            weights.is_oversized_mmap()
         );
     }
 

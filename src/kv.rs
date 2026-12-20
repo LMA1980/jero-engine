@@ -213,7 +213,21 @@ impl SingleSlotKvArena {
     ///
     /// Same as [`Self::new`].
     pub fn from_safetensors(st: &SafeTensorsFile<'_>, n_ctx: usize) -> Result<Self, K3Error> {
-        Self::new(st.metadata(), n_ctx)
+        Self::from_safetensors_with_mlock(st, n_ctx, true)
+    }
+
+    /// Allocates an in-process single-slot KV cache arena from a parsed [`SafeTensorsFile`]
+    /// with optional `mlock()`.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::new`].
+    pub fn from_safetensors_with_mlock(
+        st: &SafeTensorsFile<'_>,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Result<Self, K3Error> {
+        Self::new_with_mlock(st.metadata(), n_ctx, lock_pages)
     }
 
     /// Allocates and locks an in-process single-slot KV cache arena from a parsed [`GgufFile`],
@@ -226,6 +240,23 @@ impl SingleSlotKvArena {
     /// - Returns [`K3Error::ContextLengthExceeded`] if `n_ctx` exceeds `gguf.metadata().context_length()`.
     /// - Returns [`K3Error::InsufficientLockableMemory`] if `mmap` or `mlock` allocation fails.
     pub fn from_gguf(gguf: &GgufFile<'_>, n_ctx: usize) -> Result<Self, K3Error> {
+        Self::from_gguf_with_mlock(gguf, n_ctx, true)
+    }
+
+    /// Allocates an in-process single-slot KV cache arena from a parsed [`GgufFile`]
+    /// with optional `mlock()`.
+    ///
+    /// When `lock_pages` is `false`, anonymous pages are left unlocked and lazily demand-zeroed
+    /// by the OS kernel on first touch rather than faulted upfront.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::from_gguf`].
+    pub fn from_gguf_with_mlock(
+        gguf: &GgufFile<'_>,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Result<Self, K3Error> {
         let metadata = gguf.metadata();
         if n_ctx == 0 {
             return Err(K3Error::CapabilityMismatch {
@@ -244,7 +275,7 @@ impl SingleSlotKvArena {
         if !crate::memory::architecture_requires_kv_cache(metadata.architecture()) {
             return Ok(Self::empty(n_ctx));
         }
-        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, true) {
+        if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, lock_pages) {
             return res;
         }
 
@@ -266,7 +297,13 @@ impl SingleSlotKvArena {
         if metadata.architecture() == "deepseek2" || metadata.kv_lora_rank().is_some() {
             let kv_lora_rank = metadata.kv_lora_rank().unwrap_or(512).max(1);
             let qk_rope_head_dim = metadata.qk_rope_head_dim().unwrap_or(64).max(1);
-            return Self::with_mla_latent_dim(layer_count, kv_lora_rank, qk_rope_head_dim, n_ctx);
+            return Self::with_mla_latent_dim_mlock(
+                layer_count,
+                kv_lora_rank,
+                qk_rope_head_dim,
+                n_ctx,
+                lock_pages,
+            );
         }
         let head_count_kv = params.head_count_kv.max(1);
         let head_dim = params
@@ -278,7 +315,7 @@ impl SingleSlotKvArena {
             })
             .max(1);
 
-        Self::with_dimensions(layer_count, head_count_kv, head_dim, n_ctx)
+        Self::with_dimensions_mlock(layer_count, head_count_kv, head_dim, n_ctx, lock_pages)
     }
 
     fn try_allocate_recurrent_or_hybrid(
@@ -420,10 +457,15 @@ impl SingleSlotKvArena {
 
         let ptr = raw_ptr.cast::<f32>();
 
-        // Zero-initialize memory
-        // SAFETY: ptr is valid for writes of total_elements f32 elements.
-        unsafe {
-            ptr::write_bytes(ptr, 0, layout.total_elements);
+        // Eagerly zero-initialize only when locking pages (or under Miri).
+        // When `lock_pages` is `false` on a real OS, `MAP_ANONYMOUS` already guarantees
+        // kernel demand-zeroed pages on first touch, keeping untouched KV blocks out of RAM
+        // so oversized zero-copy mmap weight mappings retain maximum page-cache headroom.
+        if lock_pages || cfg!(miri) {
+            // SAFETY: ptr is valid for writes of total_elements f32 elements.
+            unsafe {
+                ptr::write_bytes(ptr, 0, layout.total_elements);
+            }
         }
 
         Ok(Self {

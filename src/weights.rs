@@ -29,7 +29,8 @@ use crate::capability::{
     extract_sidecar_usize, verify_model_capabilities, verify_safetensors_capabilities_with_sidecar,
 };
 use crate::memory::{
-    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_memory_admission_with,
+    MemoryFootprint, MemoryInspector, SystemMemoryInspector, check_demand_paged_admission_with,
+    check_memory_admission_with, system_page_size,
 };
 
 /// Detected binary container format backing [`LockedModelWeights`].
@@ -425,6 +426,36 @@ impl<'a> ModelView<'a> {
     pub fn repack_summary(&self) -> RepackSummary {
         self.weights.repack_summary()
     }
+
+    /// Returns `true` when the mapped file exceeds available RAM at load time.
+    #[must_use]
+    pub const fn is_oversized_mmap(&self) -> bool {
+        self.weights.is_oversized_mmap()
+    }
+
+    /// Returns the hot page-cache working-set budget in bytes for oversized `mmap` mode.
+    #[must_use]
+    pub const fn hot_cache_budget_bytes(&self) -> u64 {
+        self.weights.hot_cache_budget_bytes()
+    }
+
+    /// Returns the total byte length of page-aligned streaming tail spans eligible for eviction.
+    #[must_use]
+    pub const fn evictable_tail_bytes(&self) -> usize {
+        self.weights.evictable_tail_bytes()
+    }
+
+    /// Returns the number of streaming tail page reclamation passes executed on this mapping.
+    #[must_use]
+    pub fn tail_reclaim_count(&self) -> usize {
+        self.weights.tail_reclaim_count()
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages beyond the hot working-set budget.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        self.weights.reclaim_streaming_tail_pages()
+    }
 }
 
 impl ModelWeights for ModelView<'_> {
@@ -441,6 +472,323 @@ impl ModelWeights for ModelView<'_> {
     }
 }
 
+const SPARSE_MOE_RECLAIM_INTERVAL_SWEEPS: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TensorAccessKind {
+    CriticalHot,
+    DenseSequential,
+    SparseRandom,
+}
+
+fn classify_tensor_access(desc: &TensorDescriptor) -> TensorAccessKind {
+    let name = desc.name();
+    if desc.shape().len() <= 1
+        || name.contains("norm")
+        || name.contains("bias")
+        || name.contains("gate_inp")
+        || name.contains("router")
+        || name == "output.weight"
+        || name == "lm_head.weight"
+    {
+        return TensorAccessKind::CriticalHot;
+    }
+    if desc.shape().len() >= 3
+        || name.contains("_exps")
+        || name.contains("experts")
+        || name.contains("token_embd")
+        || name.contains("embed_tokens")
+        || name.contains("ple_embd")
+        || name.contains("position_embd")
+    {
+        return TensorAccessKind::SparseRandom;
+    }
+    TensorAccessKind::DenseSequential
+}
+
+#[inline]
+const fn align_down_page(value: usize, page_size: usize) -> usize {
+    match value.checked_div(page_size) {
+        Some(q) => q * page_size,
+        None => value,
+    }
+}
+
+#[inline]
+const fn align_up_page(value: usize, page_size: usize) -> usize {
+    if page_size == 0 {
+        return value;
+    }
+    let rem = value % page_size;
+    if rem == 0 {
+        value
+    } else {
+        value.saturating_add(page_size - rem)
+    }
+}
+
+fn page_aligned_interior(
+    start: usize,
+    end: usize,
+    file_len: usize,
+    page_size: usize,
+) -> Option<(usize, usize)> {
+    let clamped_end = end.min(file_len);
+    if page_size == 0 || start >= clamped_end {
+        return None;
+    }
+    let aligned_start = align_up_page(start, page_size);
+    let aligned_end = align_down_page(clamped_end, page_size);
+    if aligned_end > aligned_start {
+        Some((aligned_start, aligned_end - aligned_start))
+    } else {
+        None
+    }
+}
+
+fn coalesce_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if ranges.len() <= 1 {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, len)| (start, len));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let end = start.saturating_add(len);
+        if let Some(last) = merged.last_mut() {
+            let last_end = last.0.saturating_add(last.1);
+            if start <= last_end {
+                last.1 = last_end.max(end).saturating_sub(last.0);
+                continue;
+            }
+        }
+        merged.push((start, len));
+    }
+    merged
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MmapPagingPlan {
+    is_oversized: bool,
+    dense_overflow: bool,
+    hot_cache_budget_bytes: u64,
+    random_ranges: Vec<(usize, usize)>,
+    sequential_ranges: Vec<(usize, usize)>,
+    evictable_tail_ranges: Vec<(usize, usize)>,
+    evictable_tail_bytes: usize,
+}
+
+impl MmapPagingPlan {
+    #[allow(clippy::too_many_lines)]
+    fn compute(
+        metadata: &ModelMetadata,
+        file_len: usize,
+        page_size: usize,
+        available_bytes: u64,
+        anon_reserve_bytes: u64,
+        is_locked: bool,
+    ) -> Self {
+        let file_len_u64 = u64::try_from(file_len).unwrap_or(u64::MAX);
+        if is_locked || page_size == 0 {
+            return Self {
+                is_oversized: false,
+                dense_overflow: false,
+                hot_cache_budget_bytes: file_len_u64,
+                random_ranges: Vec::new(),
+                sequential_ranges: Vec::new(),
+                evictable_tail_ranges: Vec::new(),
+                evictable_tail_bytes: 0,
+            };
+        }
+
+        let is_oversized = available_bytes > 0 && file_len_u64 > available_bytes;
+        if !is_oversized {
+            let seq_len = align_down_page(file_len, page_size);
+            let sequential_ranges = if seq_len >= page_size {
+                vec![(0, seq_len)]
+            } else {
+                Vec::new()
+            };
+            return Self {
+                is_oversized: false,
+                dense_overflow: false,
+                hot_cache_budget_bytes: file_len_u64,
+                random_ranges: Vec::new(),
+                sequential_ranges,
+                evictable_tail_ranges: Vec::new(),
+                evictable_tail_bytes: 0,
+            };
+        }
+
+        let usable_avail = available_bytes.saturating_sub(anon_reserve_bytes);
+        let hot_cache_budget_bytes = (usable_avail / 4).saturating_mul(3);
+
+        let mut critical_descs: Vec<&TensorDescriptor> = Vec::new();
+        let mut dense_descs: Vec<&TensorDescriptor> = Vec::new();
+        let mut sparse_descs: Vec<&TensorDescriptor> = Vec::new();
+        let mut raw_random: Vec<(usize, usize)> = Vec::new();
+        let mut raw_sequential: Vec<(usize, usize)> = Vec::new();
+        let mut critical_bytes = 0_u64;
+        let mut dense_bytes = 0_u64;
+
+        for desc in metadata.tensors() {
+            let start = desc.absolute_offset();
+            let end = start.saturating_add(desc.byte_len());
+            let byte_len_u64 = u64::try_from(desc.byte_len()).unwrap_or(u64::MAX);
+            match classify_tensor_access(desc) {
+                TensorAccessKind::CriticalHot => {
+                    critical_bytes = critical_bytes.saturating_add(byte_len_u64);
+                    critical_descs.push(desc);
+                    if let Some(span) = page_aligned_interior(start, end, file_len, page_size) {
+                        raw_sequential.push(span);
+                    }
+                }
+                TensorAccessKind::DenseSequential => {
+                    dense_bytes = dense_bytes.saturating_add(byte_len_u64);
+                    dense_descs.push(desc);
+                    if let Some(span) = page_aligned_interior(start, end, file_len, page_size) {
+                        raw_sequential.push(span);
+                    }
+                }
+                TensorAccessKind::SparseRandom => {
+                    sparse_descs.push(desc);
+                    if let Some(span) = page_aligned_interior(start, end, file_len, page_size) {
+                        raw_random.push(span);
+                    }
+                }
+            }
+        }
+
+        let dense_overflow = critical_bytes.saturating_add(dense_bytes) > hot_cache_budget_bytes;
+        let mut rem_budget = hot_cache_budget_bytes;
+        let mut raw_evictable: Vec<(usize, usize)> = Vec::new();
+
+        for group in [critical_descs, dense_descs, sparse_descs] {
+            for desc in group {
+                let len = desc.byte_len();
+                let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+                if len_u64 <= rem_budget {
+                    rem_budget = rem_budget.saturating_sub(len_u64);
+                } else {
+                    let keep_bytes = usize::try_from(rem_budget).unwrap_or(usize::MAX).min(len);
+                    rem_budget = 0;
+                    let start = desc.absolute_offset().saturating_add(keep_bytes);
+                    let end = desc.absolute_offset().saturating_add(len);
+                    if let Some(span) = page_aligned_interior(start, end, file_len, page_size) {
+                        raw_evictable.push(span);
+                    }
+                }
+            }
+        }
+
+        if metadata.tensors().is_empty() && file_len_u64 > hot_cache_budget_bytes {
+            let start = usize::try_from(hot_cache_budget_bytes).unwrap_or(file_len);
+            if let Some(span) = page_aligned_interior(start, file_len, file_len, page_size) {
+                raw_evictable.push(span);
+            }
+        }
+
+        let random_ranges = coalesce_ranges(raw_random);
+        let sequential_ranges = coalesce_ranges(raw_sequential);
+        let evictable_tail_ranges = coalesce_ranges(raw_evictable);
+        let evictable_tail_bytes = evictable_tail_ranges
+            .iter()
+            .fold(0_usize, |acc, &(_, len)| acc.saturating_add(len));
+
+        Self {
+            is_oversized: true,
+            dense_overflow,
+            hot_cache_budget_bytes,
+            random_ranges,
+            sequential_ranges,
+            evictable_tail_ranges,
+            evictable_tail_bytes,
+        }
+    }
+}
+
+#[cfg(not(miri))]
+fn advise_range_access(ptr: *mut u8, start: usize, len: usize, random: bool) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `[ptr + start .. ptr + start + len]` is within the live mmap range.
+    unsafe {
+        let target = ptr.add(start).cast::<libc::c_void>();
+        #[cfg(target_os = "linux")]
+        {
+            let advice = if random {
+                libc::MADV_RANDOM
+            } else {
+                libc::MADV_SEQUENTIAL
+            };
+            libc::madvise(target, len, advice);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let advice = if random {
+                libc::POSIX_MADV_RANDOM
+            } else {
+                libc::POSIX_MADV_SEQUENTIAL
+            };
+            libc::posix_madvise(target, len, advice);
+        }
+    }
+}
+
+#[cfg(not(miri))]
+fn apply_initial_paging_hints(ptr: *mut u8, file_len: usize, plan: &MmapPagingPlan) {
+    #[cfg(target_os = "linux")]
+    if plan.is_oversized {
+        // SAFETY: `[ptr .. ptr + file_len]` is the live read-only mmap region.
+        unsafe {
+            libc::madvise(ptr.cast::<libc::c_void>(), file_len, libc::MADV_NOHUGEPAGE);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = file_len;
+
+    for &(start, len) in &plan.random_ranges {
+        advise_range_access(ptr, start, len, true);
+    }
+    for &(start, len) in &plan.sequential_ranges {
+        advise_range_access(ptr, start, len, false);
+    }
+}
+
+#[cfg(not(miri))]
+fn drop_clean_pages(file: &File, ptr: *mut u8, start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `[ptr + start .. ptr + start + len]` is a page-aligned sub-span
+    // of the live read-only mmap backed by `file`.
+    unsafe {
+        let target = ptr.add(start).cast::<libc::c_void>();
+        #[cfg(target_os = "linux")]
+        {
+            libc::madvise(target, len, libc::MADV_DONTNEED);
+            let off = libc::off_t::try_from(start).unwrap_or(0);
+            let advisory_len = libc::off_t::try_from(len).unwrap_or(0);
+            if advisory_len > 0 {
+                libc::posix_fadvise(
+                    file.as_raw_fd(),
+                    off,
+                    advisory_len,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            let _ = file;
+            libc::posix_madvise(target, len, libc::POSIX_MADV_DONTNEED);
+        }
+    }
+}
+
 /// Locked in-memory resident model weights backed by a read-only `mmap` mapping
 /// with an active shared file lock (`flock(LOCK_SH)`).
 #[derive(Debug)]
@@ -449,6 +797,10 @@ pub struct LockedModelWeights {
     ptr: *mut u8,
     len: usize,
     is_locked: bool,
+    is_shared_mmap: bool,
+    paging_plan: MmapPagingPlan,
+    sweep_counter: AtomicUsize,
+    tail_reclaim_count: AtomicUsize,
     format: ModelContainerFormat,
     metadata: ModelMetadata,
     tensor_index: BTreeMap<String, usize>,
@@ -576,18 +928,34 @@ fn open_from_file_inner<I: MemoryInspector>(
         });
     }
 
-    // 3. Map read-only without mlock first so pre-flight checks fail before locking RAM
-    // SAFETY: mmap is called with valid length > 0, valid fd, PROT_READ, MAP_PRIVATE.
-    let raw_void_ptr = unsafe {
+    // 3. Map read-only (preferring zero-copy MAP_SHARED with MAP_PRIVATE fallback) without mlock
+    //    first so pre-flight capability and admission checks fail before locking RAM.
+    let mut is_shared_mmap = true;
+    // SAFETY: mmap is called with valid length > 0, valid fd, PROT_READ, MAP_SHARED.
+    let mut raw_void_ptr = unsafe {
         libc::mmap(
             ptr::null_mut(),
             file_len,
             libc::PROT_READ,
-            libc::MAP_PRIVATE,
+            libc::MAP_SHARED,
             fd,
             0,
         )
     };
+    if raw_void_ptr == libc::MAP_FAILED {
+        is_shared_mmap = false;
+        // SAFETY: Fallback retry with valid length > 0, valid fd, PROT_READ, MAP_PRIVATE.
+        raw_void_ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+    }
     if raw_void_ptr == libc::MAP_FAILED {
         // SAFETY: Releasing flock upon mapping failure.
         unsafe { libc::flock(fd, libc::LOCK_UN) };
@@ -643,7 +1011,7 @@ fn open_from_file_inner<I: MemoryInspector>(
                     total_required_bytes: file_len_u64,
                 }
             } else if no_mlock {
-                crate::memory::calculate_footprint(&metadata, effective_n_ctx)?
+                check_demand_paged_admission_with(&metadata, effective_n_ctx, inspector)?
             } else {
                 check_memory_admission_with(&metadata, effective_n_ctx, inspector)?
             };
@@ -721,15 +1089,45 @@ fn open_from_file_inner<I: MemoryInspector>(
         }
     };
 
+    let available_bytes = if let Some((_, insp)) = admission {
+        insp.available_memory_bytes().unwrap_or(0)
+    } else if no_mlock {
+        SystemMemoryInspector::new()
+            .available_memory_bytes()
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let anon_reserve_bytes = footprint_opt.as_ref().map_or(0, |fp| {
+        fp.kv_bytes.saturating_add(fp.prefill_scratch_bytes as u64)
+    });
+    let paging_plan = MmapPagingPlan::compute(
+        &metadata,
+        file_len,
+        system_page_size(),
+        available_bytes,
+        anon_reserve_bytes,
+        is_locked,
+    );
+    #[cfg(not(miri))]
+    if !is_locked {
+        apply_initial_paging_hints(raw_ptr, file_len, &paging_plan);
+    }
+
     let mut tensor_index = BTreeMap::new();
     for (i, desc) in metadata.tensors().iter().enumerate() {
         tensor_index.insert(desc.name().to_owned(), i);
     }
 
-    let eager_admitted = footprint_opt
-        .as_ref()
-        .is_none_or(|fp| fp.eager_repack_enabled);
-    let repack_arena_budget = footprint_opt.as_ref().map(|fp| fp.repack_arena_bytes);
+    let eager_admitted = !paging_plan.is_oversized
+        && footprint_opt
+            .as_ref()
+            .is_none_or(|fp| fp.eager_repack_enabled);
+    let repack_arena_budget = if paging_plan.is_oversized {
+        Some(0)
+    } else {
+        footprint_opt.as_ref().map(|fp| fp.repack_arena_bytes)
+    };
     let repack_store = RepackedTensorStore::new(
         metadata.tensors().len(),
         eager_admitted,
@@ -743,6 +1141,10 @@ fn open_from_file_inner<I: MemoryInspector>(
             ptr: raw_ptr,
             len: file_len,
             is_locked,
+            is_shared_mmap,
+            paging_plan,
+            sweep_counter: AtomicUsize::new(0),
+            tail_reclaim_count: AtomicUsize::new(0),
             format,
             metadata,
             tensor_index,
@@ -794,6 +1196,43 @@ impl LockedModelWeights {
     /// Same as [`Self::open`].
     pub fn from_fd(fd: OwnedFd) -> Result<Self, K3Error> {
         Self::from_file(File::from(fd))
+    }
+
+    /// Opens the model file at `path` in unlocked, zero-copy demand-paged `mmap` mode.
+    ///
+    /// Skips the 28 GiB file-size cap and `mlock()`, allowing checkpoints larger than available
+    /// free RAM to stream directly from the kernel page cache.
+    ///
+    /// # Errors
+    /// Same as [`Self::open`], except memory-locking limits are bypassed.
+    pub fn open_mmap<P: AsRef<Path>>(path: P) -> Result<Self, K3Error> {
+        let path_ref = path.as_ref();
+        let file = File::open(path_ref).map_err(|err| K3Error::CapabilityMismatch {
+            architecture: "unknown".to_owned(),
+            reason: format!("failed to open model file '{}': {err}", path_ref.display()),
+        })?;
+        let label = path_ref.display().to_string();
+        let (weights, _, _) =
+            open_from_file_inner::<SystemMemoryInspector>(file, &label, None, false, true)?;
+        Ok(weights)
+    }
+
+    /// Wraps an already-opened [`File`] in unlocked, zero-copy demand-paged `mmap` mode.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_mmap`].
+    pub fn from_file_mmap(file: File) -> Result<Self, K3Error> {
+        let (weights, _, _) =
+            open_from_file_inner::<SystemMemoryInspector>(file, "<fd>", None, false, true)?;
+        Ok(weights)
+    }
+
+    /// Wraps an [`OwnedFd`] in unlocked, zero-copy demand-paged `mmap` mode.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_mmap`].
+    pub fn from_fd_mmap(fd: OwnedFd) -> Result<Self, K3Error> {
+        Self::from_file_mmap(File::from(fd))
     }
 
     /// Opens the GGUF model file at `path`, acquires `flock(LOCK_SH | LOCK_NB)`, parses the
@@ -884,6 +1323,49 @@ impl LockedModelWeights {
         )
     }
 
+    /// Wraps an already-opened [`File`] with full capability verification, admission checks, and
+    /// explicit `no_mlock` demand-paged mode control.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_options`].
+    pub fn from_file_with_options<I: MemoryInspector>(
+        file: File,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::from_file_with_admission_labeled_options(
+            file,
+            "<fd>",
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            no_mlock,
+        )
+    }
+
+    /// Wraps an [`OwnedFd`] (`SCM_RIGHTS` / `memfd_create`) with full capability verification,
+    /// admission checks, and explicit `no_mlock` demand-paged mode control.
+    ///
+    /// # Errors
+    /// Same as [`Self::open_with_options`].
+    pub fn from_fd_with_options<I: MemoryInspector>(
+        fd: OwnedFd,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::from_file_with_options(
+            File::from(fd),
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            no_mlock,
+        )
+    }
+
     /// Labeled internal constructor shared by path-based and FD-based admission paths.
     #[doc(hidden)]
     pub fn from_file_with_admission_labeled<I: MemoryInspector>(
@@ -893,13 +1375,33 @@ impl LockedModelWeights {
         inspector: &I,
         allow_unprivileged_mlock_eperm: bool,
     ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
-        Self::from_file_with_admission_labeled_mode(
+        Self::from_file_with_admission_labeled_options(
             file,
             label,
             n_ctx,
             inspector,
             allow_unprivileged_mlock_eperm,
             false,
+        )
+    }
+
+    /// Labeled internal constructor with explicit `no_mlock` demand-paged mode control.
+    #[doc(hidden)]
+    pub fn from_file_with_admission_labeled_options<I: MemoryInspector>(
+        file: File,
+        label: &str,
+        n_ctx: Option<usize>,
+        inspector: &I,
+        allow_unprivileged_mlock_eperm: bool,
+        no_mlock: bool,
+    ) -> Result<(Self, Box<dyn ArchRecipe>, MemoryFootprint), K3Error> {
+        Self::from_file_with_admission_labeled_mode(
+            file,
+            label,
+            n_ctx,
+            inspector,
+            allow_unprivileged_mlock_eperm,
+            no_mlock,
         )
     }
 
@@ -933,6 +1435,64 @@ impl LockedModelWeights {
     #[must_use]
     pub const fn is_locked(&self) -> bool {
         self.is_locked
+    }
+
+    /// Returns `true` if the backing file was mapped with zero-copy `MAP_SHARED`.
+    #[must_use]
+    pub const fn is_shared_mmap(&self) -> bool {
+        self.is_shared_mmap
+    }
+
+    /// Returns `true` when the mapped file exceeded available RAM at load time (unlocked mode).
+    #[must_use]
+    pub const fn is_oversized_mmap(&self) -> bool {
+        self.paging_plan.is_oversized
+    }
+
+    /// Returns the hot page-cache working-set budget in bytes for oversized `mmap` mode.
+    #[must_use]
+    pub const fn hot_cache_budget_bytes(&self) -> u64 {
+        self.paging_plan.hot_cache_budget_bytes
+    }
+
+    /// Returns the total byte length of page-aligned streaming tail spans eligible for eviction.
+    #[must_use]
+    pub const fn evictable_tail_bytes(&self) -> usize {
+        self.paging_plan.evictable_tail_bytes
+    }
+
+    /// Returns the number of streaming tail page reclamation passes executed on this mapping.
+    #[must_use]
+    pub fn tail_reclaim_count(&self) -> usize {
+        self.tail_reclaim_count.load(Ordering::Acquire)
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages beyond the hot working-set budget.
+    ///
+    /// Returns the total byte length of page-aligned spans advised for reclamation (`0` when locked,
+    /// in-memory, or when no evictable tail spans exist). Performs zero heap allocations.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        if self.is_locked
+            || !self.paging_plan.is_oversized
+            || self.paging_plan.evictable_tail_ranges.is_empty()
+        {
+            return 0;
+        }
+        #[cfg(not(miri))]
+        for &(start, len) in &self.paging_plan.evictable_tail_ranges {
+            drop_clean_pages(&self.file, self.ptr, start, len);
+        }
+        if self.paging_plan.dense_overflow {
+            #[cfg(feature = "jero-arch-llama")]
+            if jero_arch_llama::cached_matrix_count() > 0 {
+                jero_arch_llama::clear_repack_cache();
+            }
+            #[cfg(feature = "jero-arch-mistral")]
+            jero_arch_mistral::clear_global_layer_cache();
+        }
+        self.tail_reclaim_count.fetch_add(1, Ordering::AcqRel);
+        self.paging_plan.evictable_tail_bytes
     }
 
     /// Returns the raw contents of an adjacent `HuggingFace` sidecar `config.json`, if loaded.
@@ -1353,6 +1913,23 @@ fn repack_block_scaled_parallel(
 
 impl ModelWeights for LockedModelWeights {
     fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+        if self.paging_plan.is_oversized
+            && !self.paging_plan.evictable_tail_ranges.is_empty()
+            && matches!(
+                name,
+                "output_norm.weight" | "model.norm.weight" | "output_hc_norm.weight"
+            )
+        {
+            if self.paging_plan.dense_overflow {
+                let _ = self.reclaim_streaming_tail_pages();
+            } else {
+                let sweep = self.sweep_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                if sweep % SPARSE_MOE_RECLAIM_INTERVAL_SWEEPS == 0 {
+                    let _ = self.reclaim_streaming_tail_pages();
+                }
+            }
+        }
+
         if let Some(&idx) = self.tensor_index.get(name) {
             let desc: &TensorDescriptor = &self.metadata.tensors()[idx];
             return TensorView::from_bytes(
@@ -1922,12 +2499,18 @@ mod tests {
     }
 
     #[cfg(all(feature = "jero-arch-qwen", not(miri)))]
-    fn build_qwen3_test_safetensors_bytes(vocab: usize) -> Vec<u8> {
+    #[allow(clippy::too_many_lines)]
+    fn build_qwen3_test_safetensors_bytes_dims(
+        vocab: usize,
+        hidden: usize,
+        ffn: usize,
+        head_dim: usize,
+        kv_dim: usize,
+    ) -> Vec<u8> {
         use jero_core::safetensors::test_helpers::create_synthetic_safetensors;
 
         type Qwen3Row<'a> = (&'a str, &'a [usize], Option<(usize, f32)>);
 
-        let (hidden, ffn, head_dim, kv_dim) = (16_usize, 32_usize, 8_usize, 8_usize);
         let table: [Qwen3Row<'_>; 14] = [
             (
                 "model.embed_tokens.weight",
@@ -2007,21 +2590,32 @@ mod tests {
             .iter()
             .map(|(n, s, b)| (*n, QuantType::F32, *s, b.as_slice()))
             .collect();
+        let hidden_s = hidden.to_string();
+        let ffn_s = ffn.to_string();
+        let heads_q_s = (hidden / head_dim).to_string();
+        let heads_kv_s = (kv_dim / head_dim).to_string();
+        let head_dim_s = head_dim.to_string();
+        let vocab_s = vocab.to_string();
         create_synthetic_safetensors(
             &[
                 ("general.architecture", "qwen3"),
                 ("num_hidden_layers", "1"),
-                ("hidden_size", "16"),
-                ("intermediate_size", "32"),
-                ("num_attention_heads", "2"),
-                ("num_key_value_heads", "1"),
-                ("head_dim", "8"),
-                ("vocab_size", "12"),
+                ("hidden_size", &hidden_s),
+                ("intermediate_size", &ffn_s),
+                ("num_attention_heads", &heads_q_s),
+                ("num_key_value_heads", &heads_kv_s),
+                ("head_dim", &head_dim_s),
+                ("vocab_size", &vocab_s),
                 ("rms_norm_eps", "1e-6"),
                 ("rope_theta", "1000000"),
             ],
             &specs,
         )
+    }
+
+    #[cfg(all(feature = "jero-arch-qwen", not(miri)))]
+    fn build_qwen3_test_safetensors_bytes(vocab: usize) -> Vec<u8> {
+        build_qwen3_test_safetensors_bytes_dims(vocab, 16, 32, 8, 8)
     }
 
     #[test]
@@ -2114,10 +2708,227 @@ mod tests {
             LockedModelWeights::open_with_options(&path, 16, &ZeroMemoryInspector, true)
                 .expect("--no-mlock must bypass admission refusal and mlock");
         assert!(!locked.is_locked());
+        assert!(locked.is_shared_mmap());
         assert_eq!(recipe.architecture_id(), "qwen3");
         assert!(footprint.weight_bytes > 0);
 
         drop(locked);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn assert_spans_exclude(
+        ranges: &[(usize, usize)],
+        desc: &TensorDescriptor,
+        page: usize,
+        label: &str,
+    ) {
+        let desc_end = desc.absolute_offset() + desc.byte_len();
+        for &(start, len) in ranges {
+            let end = start + len;
+            assert!(
+                desc_end <= start || desc.absolute_offset() >= end,
+                "{label} [{}, {desc_end}) must stay outside evictable span [{start}, {end})",
+                desc.absolute_offset()
+            );
+            assert_eq!(start % page, 0);
+            assert_eq!(len % page, 0);
+        }
+    }
+
+    #[test]
+    fn test_mmap_paging_plan_in_memory_sparse_moe_and_dense_overflow() {
+        let page = 4096_usize;
+        // 1. In-memory model (file_len <= available_bytes): not oversized, no evictable tail.
+        let in_mem_bytes = create_synthetic_gguf_v3(
+            "llama",
+            32,
+            &[
+                ("blk.0.attn_q.weight", QuantType::F32, &[32, 32][..]),
+                ("output_norm.weight", QuantType::F32, &[32][..]),
+            ],
+        );
+        let in_mem_gguf = GgufFile::parse(&in_mem_bytes).expect("parse in-mem gguf");
+        let in_mem_plan = MmapPagingPlan::compute(
+            in_mem_gguf.metadata(),
+            in_mem_bytes.len(),
+            page,
+            u64::try_from(in_mem_bytes.len() * 4).unwrap(),
+            0,
+            false,
+        );
+        assert!(!in_mem_plan.is_oversized);
+        assert!(!in_mem_plan.dense_overflow);
+        assert_eq!(in_mem_plan.evictable_tail_ranges, []);
+        assert_eq!(in_mem_plan.evictable_tail_bytes, 0);
+
+        // 2. Sparse MoE oversized model: critical + dense fit in hot budget, 3D experts overflow.
+        let moe_bytes = create_synthetic_gguf_v3(
+            "llama4",
+            32,
+            &[
+                ("output_norm.weight", QuantType::F32, &[64][..]),
+                ("output.weight", QuantType::F32, &[64, 16][..]),
+                ("blk.0.attn_q.weight", QuantType::F32, &[32, 32][..]),
+                (
+                    "blk.0.ffn_gate_exps.weight",
+                    QuantType::F32,
+                    &[64, 64, 8][..],
+                ),
+            ],
+        );
+        let moe_gguf = GgufFile::parse(&moe_bytes).expect("parse moe gguf");
+        let moe_avail = 64 * 1024_u64;
+        assert!(u64::try_from(moe_bytes.len()).unwrap() > moe_avail);
+        let moe_plan = MmapPagingPlan::compute(
+            moe_gguf.metadata(),
+            moe_bytes.len(),
+            page,
+            moe_avail,
+            0,
+            false,
+        );
+        assert!(moe_plan.is_oversized);
+        assert!(!moe_plan.dense_overflow);
+        assert_ne!(moe_plan.random_ranges, []);
+        assert!(moe_plan.evictable_tail_bytes > 0);
+        let out_desc = moe_gguf
+            .metadata()
+            .find_tensor("output.weight")
+            .expect("output.weight desc");
+        assert_spans_exclude(
+            &moe_plan.evictable_tail_ranges,
+            out_desc,
+            page,
+            "output.weight",
+        );
+
+        // 3. Dense oversized model: critical + dense exceed hot budget -> dense_overflow = true.
+        let dense_bytes = create_synthetic_gguf_v3(
+            "llama",
+            32,
+            &[
+                ("output_norm.weight", QuantType::F32, &[64][..]),
+                ("output.weight", QuantType::F32, &[64, 16][..]),
+                ("blk.0.attn_q.weight", QuantType::F32, &[128, 128][..]),
+                ("blk.1.attn_q.weight", QuantType::F32, &[128, 128][..]),
+            ],
+        );
+        let dense_gguf = GgufFile::parse(&dense_bytes).expect("parse dense gguf");
+        let dense_avail = 48 * 1024_u64;
+        assert!(u64::try_from(dense_bytes.len()).unwrap() > dense_avail);
+        let dense_plan = MmapPagingPlan::compute(
+            dense_gguf.metadata(),
+            dense_bytes.len(),
+            page,
+            dense_avail,
+            0,
+            false,
+        );
+        assert!(dense_plan.is_oversized);
+        assert!(dense_plan.dense_overflow);
+        assert!(dense_plan.evictable_tail_bytes > 0);
+        let norm_desc = dense_gguf
+            .metadata()
+            .find_tensor("output_norm.weight")
+            .expect("output_norm.weight desc");
+        assert_spans_exclude(
+            &dense_plan.evictable_tail_ranges,
+            norm_desc,
+            page,
+            "output_norm.weight",
+        );
+    }
+
+    #[test]
+    #[cfg(all(feature = "jero-arch-qwen", not(miri)))]
+    fn test_oversized_zero_copy_mmap_parity_and_tail_reclaim() {
+        use crate::engine::SinglePromptEngine;
+        use crate::kv::SingleSlotKvArena;
+        use crate::memory::{MockMemoryInspector, calculate_footprint};
+        use std::io::Write;
+
+        let vocab = 128_usize;
+        // Real multi-page tensors (~290 KiB) so interior page-aligned spans exist on both
+        // 4 KiB Linux and 16 KiB macOS kernels.
+        let padded = build_qwen3_test_safetensors_bytes_dims(vocab, 64, 256, 32, 32);
+
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let path = std::env::temp_dir().join(format!(
+            "jero_oversized_mmap_parity_{}_{ts}.safetensors",
+            std::process::id()
+        ));
+        {
+            let mut f = File::create(&path).expect("create temp safetensors");
+            f.write_all(&padded).expect("write padded safetensors");
+            f.sync_all().expect("sync padded safetensors");
+        }
+
+        // Baseline: locked in-memory execution with generous RAM.
+        let generous = MockMemoryInspector::new(256 * 1024 * 1024, 256 * 1024 * 1024);
+        let (locked_ref, recipe_ref, _fp_ref) =
+            LockedModelWeights::open_with_admission(&path, 16, &generous)
+                .expect("open locked baseline");
+        let mut kv_ref = SingleSlotKvArena::new(locked_ref.metadata(), 16).expect("locked kv");
+        let mut engine_ref = SinglePromptEngine::new();
+        let ref_summary = engine_ref
+            .evaluate_prompt(
+                recipe_ref.as_ref(),
+                &locked_ref,
+                &mut kv_ref,
+                &[1, 3, 5],
+                vocab,
+                3,
+                |_| Ok(crate::engine::StreamAction::Continue),
+            )
+            .expect("baseline forward");
+
+        // Oversized zero-copy mmap: available RAM fits anonymous KV + scratch but is strictly less than file_len.
+        let fp = calculate_footprint(locked_ref.metadata(), 16).expect("footprint");
+        let tight_avail = fp
+            .kv_bytes
+            .saturating_add(fp.prefill_scratch_bytes as u64)
+            .saturating_add(8192);
+        assert!(tight_avail < u64::try_from(padded.len()).unwrap());
+        let tight_insp = MockMemoryInspector::new(tight_avail, 4096);
+
+        let (mmap_weights, recipe_mmap, fp_mmap) =
+            LockedModelWeights::open_with_options(&path, 16, &tight_insp, true)
+                .expect("oversized demand-paged mmap must open cleanly");
+        assert!(mmap_weights.is_shared_mmap());
+        assert!(!mmap_weights.is_locked());
+        assert!(mmap_weights.is_oversized_mmap());
+        assert!(!fp_mmap.eager_repack_enabled);
+        assert_eq!(fp_mmap.repack_arena_bytes, 0);
+        assert!(mmap_weights.evictable_tail_bytes() > 0);
+
+        let mut kv_mmap = SingleSlotKvArena::new_with_mlock(mmap_weights.metadata(), 16, false)
+            .expect("unlocked lazy kv");
+        assert!(!kv_mmap.is_locked());
+        let mut engine_mmap = SinglePromptEngine::new();
+        let mmap_summary = engine_mmap
+            .evaluate_prompt(
+                recipe_mmap.as_ref(),
+                &mmap_weights.model_view(),
+                &mut kv_mmap,
+                &[1, 3, 5],
+                vocab,
+                3,
+                |_| Ok(crate::engine::StreamAction::Continue),
+            )
+            .expect("oversized mmap forward");
+
+        assert_eq!(mmap_summary.generated_tokens, ref_summary.generated_tokens);
+        assert!(
+            mmap_weights.tail_reclaim_count() > 0
+                || mmap_weights.reclaim_streaming_tail_pages() > 0,
+            "oversized mmap streaming must reclaim tail pages"
+        );
+        assert!(mmap_weights.tail_reclaim_count() > 0);
+
+        drop(mmap_weights);
+        drop(locked_ref);
         let _ = std::fs::remove_file(&path);
     }
 }

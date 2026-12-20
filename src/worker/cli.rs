@@ -24,6 +24,8 @@ pub struct WorkerConfig {
     pub verbose: bool,
     /// Whether worker acts as socket listener rather than client.
     pub listen: bool,
+    /// Skip 28 GiB file-size cap, pre-flight memlock refusal, and `mlock()` calls (`--no-mlock` / `--mmap`).
+    pub no_mlock: bool,
 }
 
 impl Default for WorkerConfig {
@@ -37,6 +39,7 @@ impl Default for WorkerConfig {
             affinity: None,
             verbose: false,
             listen: false,
+            no_mlock: false,
         }
     }
 }
@@ -174,6 +177,9 @@ impl WorkerConfig {
                 "--listen" => {
                     config.listen = true;
                 }
+                "--no-mlock" | "--mmap" => {
+                    config.no_mlock = true;
+                }
                 unknown => {
                     return Err(WorkerError::InvalidArguments(format!(
                         "unknown option '{unknown}'"
@@ -217,6 +223,7 @@ OPTIONS:
     --threads <count>      Number of compute threads (max 6 on x100, max 8 on a100)
     --affinity <core|mask> Explicit core pinning (e.g. 8, 0x003F, 0-5, 0xFF00)
     --listen               Listen on socket rather than connecting to supervisor
+    --no-mlock, --mmap     Zero-copy shared mmap demand-paged mode (skip 28 GiB cap and mlock)
     --verbose              Enable verbose diagnostic output
     -h, --help             Print help information
     -V, --version          Print version information
@@ -304,5 +311,21 @@ mod tests {
             "gpu99".to_owned(),
         ];
         assert!(WorkerConfig::parse_args(args.into_iter()).is_err());
+    }
+
+    #[test]
+    fn test_no_mlock_and_mmap_flags() {
+        for flag in ["--no-mlock", "--mmap"] {
+            let args = vec![
+                "jero-engine".to_owned(),
+                "--socket".to_owned(),
+                "/tmp/test.sock".to_owned(),
+                "--model".to_owned(),
+                "/models/test.gguf".to_owned(),
+                flag.to_owned(),
+            ];
+            let cfg = WorkerConfig::parse_args(args.into_iter()).unwrap().unwrap();
+            assert!(cfg.no_mlock, "flag {flag} must enable no_mlock");
+        }
     }
 }

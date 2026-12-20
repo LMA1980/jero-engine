@@ -654,6 +654,11 @@ impl WorkerEngine {
                         logits_slice[i * 4..(i + 1) * 4].copy_from_slice(&val.to_ne_bytes());
                     }
 
+                    // Reclaim clean bulk prefill streaming tail pages before decode begins.
+                    if cmd.is_prefill && self.weights.is_oversized_mmap() {
+                        let _ = self.weights.reclaim_streaming_tail_pages();
+                    }
+
                     let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;
                     let (prefill_ms, decode_ms) = if cmd.is_prefill {
                         (elapsed_ms.max(0.01), 0.0)

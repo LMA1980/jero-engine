@@ -445,6 +445,7 @@ fn test_worker_engine_multi_thread_affinity_and_no_control_encroachment() {
         affinity: Some("0-3".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let weights = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine = jero_engine::worker::WorkerEngine::new(config, weights);
@@ -482,6 +483,7 @@ fn test_worker_engine_non_contiguous_affinity_multi_thread() {
         affinity: Some("0,2".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let weights = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine = jero_engine::worker::WorkerEngine::new(config, weights);
@@ -634,6 +636,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: Some("0x00C0".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w1 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_encroach = jero_engine::worker::WorkerEngine::try_new(config_encroach, w1).unwrap_err();
@@ -654,6 +657,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: Some("not_a_valid_mask".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w2 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_unparseable =
@@ -670,6 +674,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: Some("0,2".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w3 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_excess =
@@ -687,6 +692,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: None,
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w4 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_x100_t7 = jero_engine::worker::WorkerEngine::try_new(config_x100_t7, w4).unwrap_err();
@@ -710,6 +716,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: Some("8-9".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w5 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let err_a100_sub3 =
@@ -731,6 +738,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: None,
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w6 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine_x100_t4 =
@@ -749,6 +757,7 @@ fn test_worker_engine_try_new_fail_closed_validation() {
         affinity: Some("  0 - 3  ".to_owned()),
         verbose: false,
         listen: false,
+        no_mlock: false,
     };
     let w7 = jero_engine::worker::LockedWeights::open(&model_path).unwrap();
     let engine_ws = jero_engine::worker::WorkerEngine::try_new(config_ws, w7).expect("engine ws");

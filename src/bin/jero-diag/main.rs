@@ -405,7 +405,7 @@ impl DiagConfig {
                 "--ignore-eos" => {
                     config.ignore_eos = true;
                 }
-                "--no-mlock" => {
+                "--no-mlock" | "--mmap" => {
                     config.no_mlock = true;
                 }
                 "--rerank-docs" => {
@@ -655,7 +655,7 @@ fn print_usage() {
                --max-tokens <n>   Maximum generation tokens (default: 128 for diag, 16 for eval, 512 for --serve-openai)\n  \
                --raw-prompt       Bypass chat-template framing and tokenize prompt verbatim\n  \
                --ignore-eos       Continue generation until --max-tokens even when EOS/EOT tokens are emitted\n  \
-               --no-mlock         Skip 28 GiB cap, pre-flight memlock refusal, and mlock() (demand-paged mode)\n  \
+               --no-mlock, --mmap Zero-copy shared mmap demand-paged mode (skip 28 GiB cap and mlock)\n  \
                --rerank-docs <d>  Rerank one or more documents against --prompt using cross-encoder pair scoring\n  \
                --coord <strategy> Multi-core coordination profile ('spin', 'futex', 'rayon')\n  \
                --repeat <n>       Repeat benchmark iterations (N >= 3) for jitter measurement\n  \

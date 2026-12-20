@@ -92,6 +92,7 @@ fn test_e2e_worker_engine_socket_loop_and_zerocopy_dispatch() {
         affinity: None,
         verbose: true,
         listen: false,
+        no_mlock: false,
     };
     let weights = LockedWeights::open(&model_path).expect("open weights");
     let mut engine = WorkerEngine::new(config, weights);

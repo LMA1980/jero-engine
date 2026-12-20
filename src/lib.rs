@@ -76,6 +76,8 @@ pub use memory::{
     DEFAULT_PAGE_SIZE, DORY_DEFAULT_SLIDING_WINDOW, HybridLayerKind, KV_BLOCK_SIZE, LayerKvPolicy,
     MemoryFootprint, MemoryInspector, MockMemoryInspector, SystemMemoryInspector,
     architecture_requires_kv_cache, calculate_footprint, calculate_footprint_with_slots,
+    check_demand_paged_admission, check_demand_paged_admission_for_weight_bytes,
+    check_demand_paged_admission_with, check_demand_paged_admission_with_slots,
     check_memory_admission, check_memory_admission_for_weight_bytes, check_memory_admission_with,
     check_memory_admission_with_slots, estimate_dory_kv_cache_bytes, estimate_footprint,
     estimate_hybrid_kv_cache_bytes, estimate_hybrid_ssm_arena_bytes, estimate_kv_cache_bytes,
