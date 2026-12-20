@@ -25,7 +25,7 @@ Low-level compute runtime for the SpacemiT K3 AI platform (16 RISC-V cores, 32GB
 - **Compute Kernels**: Unified VLA RVV 1.0 loops with A100 IME acceleration via `jero-kernels-rvv`.
 - **Architecture Recipes**: Wired `jero-arch-*` crates (`synthetic`, `llama`, `mistral`, `phi3`, `bitnet`, `dory`) alongside built-in `gemma` (`gemma2`, `gemma3`, `gemma4`, `functiongemma`), `modernbert`, `qwen_deepseek` (`qwen2`, `qwen3`, `qwen3moe`, `deepseek2`, `qwen35`, `qwen35moe`), `deberta-v3`, `ssm`, and `machine_models` (`ttm`, `ft-transformer`, `tabpfn-v2`, `decision-transformer`) recipes.
 - **Synchronization**: Thread-group scheduling and diagnostic barriers (`SpinBarrier`, `FutexBarrier`, `WorkerPool`).
-- **Memory**: Single-slot KV arena views, sliding-window KV slicing, and `RLIMIT_MEMLOCK` admission checks.
+- **Memory**: Single-slot KV arena views (with lazy demand-zeroing when unlocked), sliding-window KV slicing, fail-closed `RLIMIT_MEMLOCK` admission by default for bare CLI invocations (ADR-037), and adaptive zero-copy `MAP_SHARED` demand-paged `mmap` (`--memory-mode <mlock|auto|mmap>`, `--daemon` / `--auto-mmap`, `--no-mlock` / `--mmap`, and `JERO_ENGINE_*` daemon env vars in `deploy/jero-engine.service` with bounded `LimitMEMLOCK=29360128K`, `MemoryHigh=26G`, `MemoryMax=28G`) featuring cgroup v2 headroom discovery, dynamic unlock-on-attach, tensor-aware `madvise` hints, and streaming tail page reclamation for models exceeding available free RAM.
 
 ## Ecosystem & Documentation
 

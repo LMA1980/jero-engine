@@ -213,7 +213,7 @@ impl WorkerEngine {
     ///
     /// # Errors
     /// Returns [`WorkerError`] if configuration, affinity, or hardware verification fails.
-    pub fn try_new(config: WorkerConfig, weights: LockedWeights) -> Result<Self, WorkerError> {
+    pub fn try_new(config: WorkerConfig, mut weights: LockedWeights) -> Result<Self, WorkerError> {
         verify_cluster_capabilities_full(
             &config.cluster,
             config.affinity.as_deref(),
@@ -241,7 +241,7 @@ impl WorkerEngine {
 
         let meta_ctx = weights.metadata().context_length();
         let initial_n_ctx = if meta_ctx > 0 { meta_ctx.min(64) } else { 64 };
-        let initial_kv = weights.instantiate_kv_arena(initial_n_ctx)?;
+        let initial_kv = weights.instantiate_kv_arena_adaptive(initial_n_ctx)?;
 
         let stop_token_ids = discover_worker_stop_tokens(&weights);
         let (phase_policy, pool) =
@@ -395,7 +395,13 @@ impl WorkerEngine {
                     let attach_n_ctx = usize::try_from(cmd.n_ctx.max(hdr.n_ctx))
                         .unwrap_or(64)
                         .max(1);
-                    let kv_arena = self.weights.instantiate_kv_arena(attach_n_ctx)?;
+                    // Drop the prior KV arena before allocating the replacement so daemon
+                    // re-attaches never transiently double KV resident memory.
+                    self.kv_arena = None;
+                    if self.weights.is_oversized_mmap() {
+                        let _ = self.weights.reclaim_streaming_tail_pages();
+                    }
+                    let kv_arena = self.weights.instantiate_kv_arena_adaptive(attach_n_ctx)?;
                     self.kv_arena = Some(kv_arena);
                     self.attach_n_ctx = attach_n_ctx;
                     self.arena = Some(arena);
@@ -652,6 +658,11 @@ impl WorkerEngine {
                     for i in 0..slab_vocab_size {
                         let val = logits.get(i).copied().unwrap_or(0.0);
                         logits_slice[i * 4..(i + 1) * 4].copy_from_slice(&val.to_ne_bytes());
+                    }
+
+                    // Reclaim clean bulk prefill streaming tail pages before decode begins.
+                    if cmd.is_prefill && self.weights.is_oversized_mmap() {
+                        let _ = self.weights.reclaim_streaming_tail_pages();
                     }
 
                     let elapsed_ms = start_time.elapsed().as_secs_f64() * 1000.0;

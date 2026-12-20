@@ -10,12 +10,15 @@ Slice=jero-runner.slice
 User=jero-runner
 Group=jero-runner
 WorkingDirectory=/var/lib/jero-runner
-EnvironmentFile=-/etc/jero-runner/engine.env
 Environment=JERO_STORE_ROOT=/var/lib/jero-runner
+Environment=JERO_ENGINE_MEMORY_MODE=auto
+Environment=JERO_ENGINE_LISTEN=1
+EnvironmentFile=-/etc/jero-runner/engine.env
 ExecStart=/usr/local/bin/jero-engine
 Restart=on-failure
 RestartSec=5
 LimitMEMLOCK=29360128K
+MemoryHigh=26G
 MemoryMax=28G
 TasksMax=128
 CapabilityBoundingSet=

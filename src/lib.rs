@@ -74,12 +74,17 @@ pub use jero_core::{
 pub use kv::{SingleSlotKvArena, SlidingWindowKvView, write_and_slice_sliding_kv};
 pub use memory::{
     DEFAULT_PAGE_SIZE, DORY_DEFAULT_SLIDING_WINDOW, HybridLayerKind, KV_BLOCK_SIZE, LayerKvPolicy,
-    MemoryFootprint, MemoryInspector, MockMemoryInspector, SystemMemoryInspector,
-    architecture_requires_kv_cache, calculate_footprint, calculate_footprint_with_slots,
-    check_memory_admission, check_memory_admission_for_weight_bytes, check_memory_admission_with,
-    check_memory_admission_with_slots, estimate_dory_kv_cache_bytes, estimate_footprint,
-    estimate_hybrid_kv_cache_bytes, estimate_hybrid_ssm_arena_bytes, estimate_kv_cache_bytes,
-    estimate_mla_kv_cache_bytes, gemma_layer_kv_policies, system_page_size,
+    MemoryFootprint, MemoryInspector, MemoryResidencyMode, MockMemoryInspector,
+    SystemMemoryInspector, architecture_requires_kv_cache, calculate_footprint,
+    calculate_footprint_with_slots, check_demand_paged_admission,
+    check_demand_paged_admission_for_weight_bytes, check_demand_paged_admission_with,
+    check_demand_paged_admission_with_slots, check_memory_admission,
+    check_memory_admission_for_weight_bytes, check_memory_admission_with,
+    check_memory_admission_with_slots, effective_cgroup_v2_available_bytes_with,
+    estimate_dory_kv_cache_bytes, estimate_footprint, estimate_hybrid_kv_cache_bytes,
+    estimate_hybrid_ssm_arena_bytes, estimate_kv_cache_bytes, estimate_mla_kv_cache_bytes,
+    gemma_layer_kv_policies, parse_cgroup_memory_max, parse_cgroup_reclaimable_file_bytes,
+    parse_cgroup_v2_rel_path, system_page_size,
 };
 #[cfg(feature = "jero-arch-ssm")]
 pub use ssm as arch_ssm;
