@@ -376,6 +376,9 @@ mod tests {
             .rollout_ddim(&[0.2, -0.4, 0.1], &[0.0, 0.0, 0.0], &env, 4, 6, 7)
             .expect("ddim rollout");
         assert_eq!(ddim.steps.len(), 4);
-        assert!(jitter.p99_ms < 20.0);
+        assert!(jitter.p99_ms.is_finite() && jitter.p99_ms >= 0.0);
+        if !cfg!(miri) {
+            assert!(jitter.p99_ms < 20.0);
+        }
     }
 }
