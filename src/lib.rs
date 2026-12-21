@@ -5,6 +5,10 @@
 //! with RVV 1.0 (`+v`) per ADR-029.
 
 pub mod affinity;
+#[cfg(feature = "jero-arch-audio")]
+pub mod audio_gen;
+pub mod avatar;
+pub mod cad;
 pub mod capability;
 pub mod certification;
 pub mod chat_template;
@@ -13,16 +17,29 @@ pub mod engine;
 pub mod forward;
 #[cfg(feature = "jero-arch-gemma")]
 pub mod gemma;
+#[cfg(feature = "jero-arch-3d")]
+pub mod geom3d;
+#[cfg(feature = "jero-arch-graphic")]
+pub mod graphic;
 pub mod kv;
+pub mod literary_qoe;
 #[cfg(feature = "jero-arch-machine")]
 pub mod machine_models;
+pub mod media_parity;
 pub mod memory;
 #[cfg(feature = "jero-arch-encoder")]
 pub mod modernbert;
 #[cfg(feature = "jero-arch-qwen")]
 pub mod qwen_deepseek;
+pub mod robotics;
+pub mod speculative;
+#[cfg(feature = "jero-arch-speech")]
+pub mod speech;
 #[cfg(feature = "jero-arch-ssm")]
 pub mod ssm;
+pub mod tutor;
+#[cfg(feature = "jero-arch-video")]
+pub mod video;
 pub mod weights;
 pub mod worker;
 pub use worker as jero_worker;
@@ -98,8 +115,59 @@ pub use ssm::{
 pub use weights::repack_tensor_parallel;
 pub use weights::{
     LockedModelWeights, ModelContainerFormat, ModelView, ParsedModelContainer, RepackSummary,
-    RepackedTensorEntry, RepackedTensorStore,
+    RepackedTensorEntry, RepackedTensorStore, ShardedLockedModelWeights,
 };
+
+#[cfg(feature = "jero-arch-audio")]
+pub use audio_gen::{
+    MAX_AUDIO_DURATION_SECONDS, MusicGenDelayPatternRecipe, STABLE_AUDIO_SAMPLE_RATE_HZ,
+    StableAudioConfig, StableAudioFlowRecipe, apply_delay_pattern, remove_delay_pattern,
+};
+pub use avatar::{Audio2BlendshapeRecipe, MdmMotionRecipe, NpcState, NpcStateController};
+pub use cad::{
+    CadAssemblyKind, CadRevisionBundle, CadRevisionDiffEngine, DeepCadStepRecipe,
+    MIN_OPENSCAD_MAJOR, OpenScadCliGate, OpenScadManifoldRecipe, OpenScadSandboxPolicy,
+    OpenScadSpecConfig, PrintabilityDfmVerifier, build_box_triangles, encode_binary_stl,
+};
+#[cfg(feature = "jero-arch-3d")]
+pub use geom3d::{
+    GLB_CHUNK_BIN, GLB_CHUNK_JSON, GLB_MAGIC, GaussianSplat3d, LgmGaussianSplatRecipe,
+    TripoSr3dRecipe, encode_glb_v2, encode_ply_splats, parse_ply_splats, validate_glb_v2,
+};
+#[cfg(feature = "jero-arch-graphic")]
+pub use graphic::{
+    ControlNetConditioning, FluxSchnellRecipe, GraphicBackbone, GraphicSynthesisConfig,
+    Img2ImgConfig, InpaintMask, Latent2dDiffusionEngine, LoraAdapter, MAX_SVG_DEPTH, MAX_SVG_NODES,
+    MAX_SVG_PATH_COMMANDS, SanaDiTRecipe, SdxlTurboRecipe, UpscaleFactor, VectorSvgRecipe,
+    quantize_svg_coord, sanitize_svg_strict, upscale_tiled_rgb,
+};
+pub use literary_qoe::{
+    AudiobookNarrationRecipe, AudiobookSegmentMeta, CastVoiceTable, FimCursorWindow, JudgeModality,
+    LiteratureChunk, NextEditCancellationToken, NextEditLatencyHistogram, NextEditRecipe,
+    PerceptualJudgeRunner, PerceptualJudgeSpec, ReadabilityPreset, SpoilerBoundaryGuard,
+    adapt_reading_style, encode_wav_pcm16,
+};
+pub use media_parity::{
+    DeterministicRng, MediaParityReport, compute_psnr_db, compute_snr_db,
+    evaluate_media_parity_bytes, evaluate_media_parity_pcm, evaluate_media_parity_rgb,
+    sha256_bytes, sha256_hex,
+};
+pub use robotics::{
+    ActActionChunkingRecipe, ControlJitterStats, KinematicEnvelope, SmolVlaRecipe,
+    VisuomotorDiffusionPolicyRecipe, temporal_ensemble_chunks,
+};
+pub use speculative::{
+    MtpTreeBranch, SpeculativeConfig, SpeculativeMetrics, SpeculativeResult, rollback_kv_cache,
+    verify_mtp_tree_greedy, verify_speculative_greedy, verify_speculative_lossless_rejection,
+};
+#[cfg(feature = "jero-arch-speech")]
+pub use speech::{
+    KokoroStyleTtsRecipe, MAX_PHONEME_TOKENS, MAX_UTTERANCE_SECONDS, RvqAudioTtsRecipe,
+    SPEECH_SAMPLE_RATE_HZ, TtsSynthesisConfig, VitsPiperRecipe,
+};
+pub use tutor::{HintLevel, LearnerState, SocraticTutorRecipe, TutorTurnResult};
+#[cfg(feature = "jero-arch-video")]
+pub use video::{LtxVideoRecipe, VideoClip, VideoSynthesisConfig, Wan21VideoRecipe};
 
 #[cfg(feature = "jero-arch-llama")]
 pub use jero_arch_llama as arch_llama;
@@ -230,6 +298,21 @@ pub const HAS_ARCH_VISION: bool = cfg!(feature = "jero-arch-vision");
 
 /// Indicates whether the `jero-arch-whisper` architecture recipe feature gate is enabled.
 pub const HAS_ARCH_WHISPER: bool = cfg!(feature = "jero-arch-whisper");
+
+/// Indicates whether the `jero-arch-speech` modular feature gate is enabled.
+pub const HAS_ARCH_SPEECH: bool = cfg!(feature = "jero-arch-speech");
+
+/// Indicates whether the `jero-arch-audio` modular feature gate is enabled.
+pub const HAS_ARCH_AUDIO: bool = cfg!(feature = "jero-arch-audio");
+
+/// Indicates whether the `jero-arch-graphic` modular feature gate is enabled.
+pub const HAS_ARCH_GRAPHIC: bool = cfg!(feature = "jero-arch-graphic");
+
+/// Indicates whether the `jero-arch-video` modular feature gate is enabled.
+pub const HAS_ARCH_VIDEO: bool = cfg!(feature = "jero-arch-video");
+
+/// Indicates whether the `jero-arch-3d` modular feature gate is enabled.
+pub const HAS_ARCH_3D: bool = cfg!(feature = "jero-arch-3d");
 
 /// Indicates whether the `jero-arch-ttm` architecture recipe feature gate is enabled.
 pub const HAS_ARCH_TTM: bool = cfg!(feature = "jero-arch-ttm");

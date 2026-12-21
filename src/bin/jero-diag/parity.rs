@@ -169,3 +169,191 @@ pub fn run_parity_dump<W: Write>(
 
     Ok(report)
 }
+
+/// Runs deterministic fixed-seed media synthesis parity checks and exports a
+/// [`jero_engine::MediaParityReport`] JSON payload (`--dump-media-parity <path>`).
+pub fn run_media_parity_dump<W: Write>(
+    config: &DiagConfig,
+    mut out: W,
+) -> Result<jero_engine::MediaParityReport, K3Error> {
+    let dump_path =
+        config
+            .dump_media_parity
+            .as_deref()
+            .ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "cli".to_owned(),
+                reason: "missing required --dump-media-parity <path>".to_owned(),
+            })?;
+    let kind = config.media_kind.as_deref().unwrap_or("audio");
+    let seed = config.seed.unwrap_or(42);
+    let report = match kind {
+        "audio" | "kokoro" => {
+            #[cfg(feature = "jero-arch-speech")]
+            {
+                let pcm = jero_engine::KokoroStyleTtsRecipe::new().synthesize(
+                    &[1, 4, 7, 12],
+                    &jero_engine::TtsSynthesisConfig {
+                        seed,
+                        ..jero_engine::TtsSynthesisConfig::default()
+                    },
+                )?;
+                jero_engine::evaluate_media_parity_pcm("kokoro", seed, &pcm, None)?
+            }
+            #[cfg(not(feature = "jero-arch-speech"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "kokoro".to_owned(),
+                    reason: "jero-arch-speech feature not compiled".to_owned(),
+                });
+            }
+        }
+        "music" | "stable-audio" => {
+            #[cfg(feature = "jero-arch-audio")]
+            {
+                let pcm = jero_engine::StableAudioFlowRecipe::new().synthesize(
+                    &[2, 5, 8],
+                    &jero_engine::StableAudioConfig {
+                        duration_seconds: 0.05,
+                        sample_rate_hz: 1600,
+                        steps: 2,
+                        seed,
+                        ..jero_engine::StableAudioConfig::default()
+                    },
+                )?;
+                jero_engine::evaluate_media_parity_pcm("stable-audio", seed, &pcm, None)?
+            }
+            #[cfg(not(feature = "jero-arch-audio"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "stable-audio".to_owned(),
+                    reason: "jero-arch-audio feature not compiled".to_owned(),
+                });
+            }
+        }
+        "image" | "sana" => {
+            #[cfg(feature = "jero-arch-graphic")]
+            {
+                let rgb =
+                    jero_engine::Latent2dDiffusionEngine::new(jero_engine::GraphicBackbone::Sana)
+                        .generate_with_progress(
+                        &[1, 3, 5],
+                        &jero_engine::GraphicSynthesisConfig {
+                            width: 16,
+                            height: 16,
+                            vae_tile_size: 8,
+                            vae_tile_overlap: 2,
+                            steps: 2,
+                            seed,
+                            ..jero_engine::GraphicSynthesisConfig::default()
+                        },
+                        |_, _| true,
+                    )?;
+                jero_engine::evaluate_media_parity_rgb("sana", seed, &rgb, None)?
+            }
+            #[cfg(not(feature = "jero-arch-graphic"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "sana".to_owned(),
+                    reason: "jero-arch-graphic feature not compiled".to_owned(),
+                });
+            }
+        }
+        "svg" => {
+            #[cfg(feature = "jero-arch-graphic")]
+            {
+                let svg =
+                    jero_engine::VectorSvgRecipe::new().synthesize_svg(&[1, 2, 3], 64, 64, seed)?;
+                jero_engine::evaluate_media_parity_bytes("svg", seed, svg.as_bytes(), None)?
+            }
+            #[cfg(not(feature = "jero-arch-graphic"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "svg".to_owned(),
+                    reason: "jero-arch-graphic feature not compiled".to_owned(),
+                });
+            }
+        }
+        "video" | "wan2.1" => {
+            #[cfg(feature = "jero-arch-video")]
+            {
+                let clip = jero_engine::Wan21VideoRecipe::new().generate(
+                    &[1, 2, 3],
+                    &jero_engine::VideoSynthesisConfig {
+                        frames: 2,
+                        width: 4,
+                        height: 4,
+                        steps: 2,
+                        seed,
+                        ..jero_engine::VideoSynthesisConfig::default()
+                    },
+                    |_, _| {},
+                )?;
+                let mut flat = Vec::new();
+                for f in &clip.rgb_frames {
+                    flat.extend_from_slice(f);
+                }
+                jero_engine::evaluate_media_parity_rgb("wan2.1", seed, &flat, None)?
+            }
+            #[cfg(not(feature = "jero-arch-video"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "wan2.1".to_owned(),
+                    reason: "jero-arch-video feature not compiled".to_owned(),
+                });
+            }
+        }
+        "glb" | "triposr" => {
+            #[cfg(feature = "jero-arch-3d")]
+            {
+                let (_, glb) = jero_engine::TripoSr3dRecipe::new().generate_glb(seed, 0.9)?;
+                jero_engine::evaluate_media_parity_bytes("triposr", seed, &glb, None)?
+            }
+            #[cfg(not(feature = "jero-arch-3d"))]
+            {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "triposr".to_owned(),
+                    reason: "jero-arch-3d feature not compiled".to_owned(),
+                });
+            }
+        }
+        other => {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: other.to_owned(),
+                reason: format!("unsupported --media-kind '{other}'"),
+            });
+        }
+    };
+
+    let serialized =
+        serde_json::to_string_pretty(&report).map_err(|e| K3Error::CapabilityMismatch {
+            architecture: "dump_media_parity".to_owned(),
+            reason: e.to_string(),
+        })?;
+    if dump_path != "-" {
+        if let Some(parent) = Path::new(dump_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| K3Error::CapabilityMismatch {
+                architecture: "dump_media_parity".to_owned(),
+                reason: format!("failed to create parent directory for '{dump_path}': {e}"),
+            })?;
+        }
+        std::fs::write(dump_path, format!("{serialized}\n")).map_err(|e| {
+            K3Error::CapabilityMismatch {
+                architecture: "dump_media_parity".to_owned(),
+                reason: format!("failed to write --dump-media-parity '{dump_path}': {e}"),
+            }
+        })?;
+    }
+    if config.json || dump_path == "-" {
+        let _ = writeln!(out, "{serialized}");
+    } else {
+        let _ = writeln!(
+            out,
+            "[media-parity] kind={} seed={} sha256={} snr_db={:.2} psnr_db={:.2} -> {}",
+            report.media_kind, report.seed, report.sha256, report.snr_db, report.psnr_db, dump_path
+        );
+    }
+    let _ = out.flush();
+    Ok(report)
+}

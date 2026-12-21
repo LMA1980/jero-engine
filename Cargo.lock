@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-encoder"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#b9e3d0b3b04fd31997ee084a79873c9f3324712e"
+source = "git+https://github.com/LMA1980/jero-arch-encoder.git?branch=main#0a1ce9ab7e793d02f0b37a0e6151b06fc8b851b9"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -435,7 +435,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-machine"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#9eed9f6d8cfbae3ffb239f8757995cce21584103"
+source = "git+https://github.com/LMA1980/jero-arch-machine.git?branch=main#3383b127248fbe8e0f21c6216ddcb01cd8232ed0"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -494,7 +494,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-vision"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#1ea60935abc378d504be1883d125966ad0f8fe63"
+source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#ff94aa9b62f6a11ffd61dc6d81220c266803dfa3"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -504,7 +504,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-whisper"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#ec3e3d7aa5311d6273c49c21b0dea4024ffafe6e"
+source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#9d22ff64d875e667c113fd7c499636ba7ae4ef87"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -514,7 +514,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#17c99026cbcf07493e20ff27ee3deffc3a72a52d"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#28e200da71dc56a83b4f3b78e4faf52124a032a3"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -564,7 +564,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#49d254ab6db139ff5865e8661f34dced10b05396"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#6caa2de4c84f5bf5717ef5ffbc7a3d64c0fc5ef2"
 dependencies = [
  "jero-core",
  "rayon",
