@@ -12,6 +12,19 @@ use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::thread;
 
+static SOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn short_socket_path(name: &str) -> std::path::PathBuf {
+    let candidate = std::env::temp_dir().join(name);
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        let pid = std::process::id();
+        let seq = SOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::path::PathBuf::from(format!("/tmp/je_e2e_{pid}_{seq}.sock"))
+    }
+}
+
 use jero_core::QuantType;
 use jero_core::gguf::{GGUF_MAGIC, GGUF_VERSION_V3, align_up};
 use jero_core::ipc::layout::{
@@ -284,7 +297,7 @@ fn test_e2e_worker_subprocess_lifecycle_and_shutdown() {
     }
 
     // 2. Prepare UDS socket path for communication
-    let socket_path = std::env::temp_dir().join("k3_worker_subproc.sock");
+    let socket_path = short_socket_path("k3_worker_subproc.sock");
     if socket_path.exists() {
         let _ = std::fs::remove_file(&socket_path);
     }
@@ -574,7 +587,7 @@ fn test_e2e_worker_binary_llama_ipc_matches_single_prompt_engine_bit_for_bit() {
 
     let pid = std::process::id();
     let model_path = std::env::temp_dir().join(format!("test_e2e_llama_parity_{pid}.gguf"));
-    let socket_path = std::env::temp_dir().join(format!("test_e2e_llama_parity_{pid}.sock"));
+    let socket_path = short_socket_path(&format!("test_e2e_llama_parity_{pid}.sock"));
     let shm_name = format!("e2e_llama_p_{pid}");
     let _ = std::fs::remove_file(&socket_path);
 
@@ -1140,8 +1153,7 @@ fn test_daemon_oversized_zero_copy_mmap_env_and_supervised_ipc() {
     let tight_str = tight_avail.to_string();
 
     for mode_idx in 0..2 {
-        let sock_path =
-            std::env::temp_dir().join(format!("k3_daemon_mmap_{pid}_{ts}_{mode_idx}.sock"));
+        let sock_path = short_socket_path(&format!("k3_daemon_mmap_{pid}_{ts}_{mode_idx}.sock"));
         let _ = std::fs::remove_file(&sock_path);
         let arena_bytes: usize = 128 * 1024;
         let shm_name = format!("dmmap_{pid}_{mode_idx}");
