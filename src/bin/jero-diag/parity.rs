@@ -170,8 +170,99 @@ pub fn run_parity_dump<W: Write>(
     Ok(report)
 }
 
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFF_u32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    let mut s1 = 1_u32;
+    let mut s2 = 0_u32;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % 65_521;
+        s2 = (s2 + s1) % 65_521;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], data: &[u8]) {
+    let len = u32::try_from(data.len()).unwrap_or(0);
+    out.extend_from_slice(&len.to_be_bytes());
+    let crc_start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(data);
+    let crc = crc32_ieee(&out[crc_start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Encodes an RGB8 pixel buffer (`width * height * 3`) into a valid standard PNG using
+/// uncompressed zlib stored deflate blocks (zero external codec dependencies).
+fn encode_rgb8_png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w.saturating_mul(3);
+    let mut scanlines = Vec::with_capacity(h.saturating_mul(row_bytes + 1));
+    for y in 0..h {
+        scanlines.push(0_u8); // filter type 0 (None)
+        let start = y.saturating_mul(row_bytes);
+        let end = start.saturating_add(row_bytes).min(rgb.len());
+        scanlines.extend_from_slice(&rgb[start..end]);
+        while scanlines.len() < (y + 1) * (row_bytes + 1) {
+            scanlines.push(0);
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(scanlines.len() + 64);
+    zlib.extend_from_slice(&[0x78, 0x01]); // CMF=8/32K, FLG=no-dict/fastest
+    let chunks: Vec<&[u8]> = scanlines.chunks(65_535).collect();
+    let total = chunks.len().max(1);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let is_final = u8::from(idx + 1 == total);
+        zlib.push(is_final);
+        let len = u16::try_from(chunk.len()).unwrap_or(0);
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&scanlines).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB, non-interlaced
+
+    let mut png = Vec::with_capacity(8 + 25 + zlib.len() + 24);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn write_exported_media_file(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), K3Error> {
+    std::fs::create_dir_all(dir).map_err(|e| K3Error::CapabilityMismatch {
+        architecture: "export_media_dir".to_owned(),
+        reason: format!("failed to create '{}': {e}", dir.display()),
+    })?;
+    let target = dir.join(filename);
+    std::fs::write(&target, bytes).map_err(|e| K3Error::CapabilityMismatch {
+        architecture: "export_media_dir".to_owned(),
+        reason: format!("failed to write '{}': {e}", target.display()),
+    })
+}
+
 /// Runs deterministic fixed-seed media synthesis parity checks and exports a
 /// [`jero_engine::MediaParityReport`] JSON payload (`--dump-media-parity <path>`).
+///
+/// When `--export-media-dir <dir>` is supplied, also writes the synthesized artifact bytes
+/// (`sample.wav`, `sample.png`, `sample.svg`, `sample.glb`, or `sample_frame0.png`) into `<dir>`.
 pub fn run_media_parity_dump<W: Write>(
     config: &DiagConfig,
     mut out: W,
@@ -186,6 +277,7 @@ pub fn run_media_parity_dump<W: Write>(
             })?;
     let kind = config.media_kind.as_deref().unwrap_or("audio");
     let seed = config.seed.unwrap_or(42);
+    let export_dir = config.export_media_dir.as_deref().map(Path::new);
     let report = match kind {
         "audio" | "kokoro" => {
             #[cfg(feature = "jero-arch-speech")]
@@ -197,6 +289,11 @@ pub fn run_media_parity_dump<W: Write>(
                         ..jero_engine::TtsSynthesisConfig::default()
                     },
                 )?;
+                if let Some(dir) = export_dir {
+                    let wav =
+                        jero_engine::encode_wav_pcm16(&pcm, jero_engine::SPEECH_SAMPLE_RATE_HZ);
+                    write_exported_media_file(dir, "sample.wav", &wav)?;
+                }
                 jero_engine::evaluate_media_parity_pcm("kokoro", seed, &pcm, None)?
             }
             #[cfg(not(feature = "jero-arch-speech"))]
@@ -210,16 +307,21 @@ pub fn run_media_parity_dump<W: Write>(
         "music" | "stable-audio" => {
             #[cfg(feature = "jero-arch-audio")]
             {
+                let sample_rate_hz = 1600_u32;
                 let pcm = jero_engine::StableAudioFlowRecipe::new().synthesize(
                     &[2, 5, 8],
                     &jero_engine::StableAudioConfig {
                         duration_seconds: 0.05,
-                        sample_rate_hz: 1600,
+                        sample_rate_hz,
                         steps: 2,
                         seed,
                         ..jero_engine::StableAudioConfig::default()
                     },
                 )?;
+                if let Some(dir) = export_dir {
+                    let wav = jero_engine::encode_wav_pcm16(&pcm, sample_rate_hz);
+                    write_exported_media_file(dir, "sample.wav", &wav)?;
+                }
                 jero_engine::evaluate_media_parity_pcm("stable-audio", seed, &pcm, None)?
             }
             #[cfg(not(feature = "jero-arch-audio"))]
@@ -233,13 +335,15 @@ pub fn run_media_parity_dump<W: Write>(
         "image" | "sana" => {
             #[cfg(feature = "jero-arch-graphic")]
             {
+                let width = 16_u32;
+                let height = 16_u32;
                 let rgb =
                     jero_engine::Latent2dDiffusionEngine::new(jero_engine::GraphicBackbone::Sana)
                         .generate_with_progress(
                         &[1, 3, 5],
                         &jero_engine::GraphicSynthesisConfig {
-                            width: 16,
-                            height: 16,
+                            width,
+                            height,
                             vae_tile_size: 8,
                             vae_tile_overlap: 2,
                             steps: 2,
@@ -248,6 +352,10 @@ pub fn run_media_parity_dump<W: Write>(
                         },
                         |_, _| true,
                     )?;
+                if let Some(dir) = export_dir {
+                    let png = encode_rgb8_png(width, height, &rgb);
+                    write_exported_media_file(dir, "sample.png", &png)?;
+                }
                 jero_engine::evaluate_media_parity_rgb("sana", seed, &rgb, None)?
             }
             #[cfg(not(feature = "jero-arch-graphic"))]
@@ -263,6 +371,9 @@ pub fn run_media_parity_dump<W: Write>(
             {
                 let svg =
                     jero_engine::VectorSvgRecipe::new().synthesize_svg(&[1, 2, 3], 64, 64, seed)?;
+                if let Some(dir) = export_dir {
+                    write_exported_media_file(dir, "sample.svg", svg.as_bytes())?;
+                }
                 jero_engine::evaluate_media_parity_bytes("svg", seed, svg.as_bytes(), None)?
             }
             #[cfg(not(feature = "jero-arch-graphic"))]
@@ -276,18 +387,26 @@ pub fn run_media_parity_dump<W: Write>(
         "video" | "wan2.1" => {
             #[cfg(feature = "jero-arch-video")]
             {
+                let width = 4_u32;
+                let height = 4_u32;
                 let clip = jero_engine::Wan21VideoRecipe::new().generate(
                     &[1, 2, 3],
                     &jero_engine::VideoSynthesisConfig {
                         frames: 2,
-                        width: 4,
-                        height: 4,
+                        width,
+                        height,
                         steps: 2,
                         seed,
                         ..jero_engine::VideoSynthesisConfig::default()
                     },
                     |_, _| {},
                 )?;
+                if let Some(dir) = export_dir
+                    && let Some(frame0) = clip.rgb_frames.first()
+                {
+                    let png = encode_rgb8_png(width, height, frame0);
+                    write_exported_media_file(dir, "sample_frame0.png", &png)?;
+                }
                 let mut flat = Vec::new();
                 for f in &clip.rgb_frames {
                     flat.extend_from_slice(f);
@@ -306,6 +425,9 @@ pub fn run_media_parity_dump<W: Write>(
             #[cfg(feature = "jero-arch-3d")]
             {
                 let (_, glb) = jero_engine::TripoSr3dRecipe::new().generate_glb(seed, 0.9)?;
+                if let Some(dir) = export_dir {
+                    write_exported_media_file(dir, "sample.glb", &glb)?;
+                }
                 jero_engine::evaluate_media_parity_bytes("triposr", seed, &glb, None)?
             }
             #[cfg(not(feature = "jero-arch-3d"))]

@@ -2,7 +2,11 @@
 //! `ISO-10303-21` B-Rep/STEP), sandboxed `OpenSCAD` CLI log gate, compiled-mesh
 //! `PrintabilityDfmVerifier`, and immutable `vXX -> vYY` STL revision diff engine (`#327`–`#331`).
 
+use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use jero_core::{
     BrepStepTopologyDescriptor, CadRevisionLink, CustomizerParam, CustomizerParamKind, K3Error,
@@ -33,6 +37,201 @@ pub enum CadAssemblyKind {
     KnuckleHinge,
     /// General parametric mounting bracket.
     Bracket,
+    /// Two-piece enclosure (base + lid) with optional fasteners and ventilation slots.
+    Enclosure,
+    /// Tapered ventilation shroud / fan duct with flange mounting holes and finger guard.
+    VentShroud,
+}
+
+/// Structured parametric constraints parsed from natural-language CAD prompts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParsedCadPrompt {
+    /// Selected assembly template.
+    pub kind: CadAssemblyKind,
+    /// Overall width (X) in millimeters.
+    pub width_mm: f64,
+    /// Overall depth (Y) in millimeters.
+    pub depth_mm: f64,
+    /// Overall height (Z) in millimeters.
+    pub height_mm: f64,
+    /// Nominal wall / plate thickness in millimeters.
+    pub wall_thickness_mm: f64,
+    /// Optional ISO metric fastener size (`2`..=`8` for `M2`..=`M8`).
+    pub fastener_metric: Option<u32>,
+    /// Fastener count when mounting holes are requested.
+    pub fastener_count: u32,
+    /// Chamfer size in millimeters (`0.0` when omitted).
+    pub chamfer_mm: f64,
+    /// Corner fillet radius in millimeters (`0.0` when omitted).
+    pub fillet_mm: f64,
+    /// Whether ventilation grille slots / finger guard are included.
+    pub include_grille: bool,
+    /// Optional fan frame size (mm) for [`CadAssemblyKind::VentShroud`].
+    pub fan_size_mm: Option<f64>,
+    /// Nominal thread outer diameter (mm) for [`CadAssemblyKind::ThreadedConnector`].
+    pub thread_diameter_mm: f64,
+    /// Thread pitch (mm) for [`CadAssemblyKind::ThreadedConnector`].
+    pub thread_pitch_mm: f64,
+    /// Knuckle segment count (`5`, `7`, or `9`) for [`CadAssemblyKind::KnuckleHinge`].
+    pub hinge_segments: u32,
+}
+
+/// Rendered binary outputs produced by a live `OpenSCAD >= 2026.x` Manifold invocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenScadRenderArtifacts {
+    /// Reported `OpenSCAD --version` line.
+    pub openscad_version: String,
+    /// Compiled binary or ASCII STL bytes.
+    pub stl_bytes: Vec<u8>,
+    /// Compiled `lazy-union` multi-object `.3mf` bytes.
+    pub threemf_bytes: Vec<u8>,
+    /// Orthographic isometric preview PNG bytes.
+    pub iso_png: Vec<u8>,
+    /// Orthographic top-down preview PNG bytes.
+    pub top_png: Vec<u8>,
+    /// Orthographic front elevation preview PNG bytes.
+    pub front_png: Vec<u8>,
+    /// Orthographic right elevation preview PNG bytes.
+    pub right_png: Vec<u8>,
+}
+
+impl OpenScadRenderArtifacts {
+    /// Returns the four orthographic preview entries keyed by view angle name.
+    #[must_use]
+    pub fn ortho_entries(&self) -> [(&'static str, &[u8]); 4] {
+        [
+            ("iso", &self.iso_png),
+            ("top", &self.top_png),
+            ("front", &self.front_png),
+            ("right", &self.right_png),
+        ]
+    }
+}
+
+fn parse_first_f64(text: &str) -> Option<f64> {
+    let mut start = None;
+    for (idx, ch) in text.char_indices() {
+        if ch.is_ascii_digit() {
+            start = Some(idx);
+            break;
+        }
+    }
+    let s = start?;
+    let mut end = s;
+    let mut seen_dot = false;
+    for (rel, ch) in text[s..].char_indices() {
+        if ch.is_ascii_digit() {
+            end = s + rel + ch.len_utf8();
+        } else if ch == '.' && !seen_dot {
+            seen_dot = true;
+            end = s + rel + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    text[s..end].parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn extract_keyword_mm(lower: &str, keywords: &[&str]) -> Option<f64> {
+    for &kw in keywords {
+        let mut search = lower;
+        while let Some(pos) = search.find(kw) {
+            let after = &search[pos + kw.len()..];
+            let trimmed = after.trim_start_matches([' ', ':', '=', '-', '(']);
+            if let Some(val) = parse_first_f64(trimmed) {
+                return Some(val);
+            }
+            search = after;
+        }
+    }
+    None
+}
+
+fn parse_triple_dimensions_mm(lower: &str) -> Option<(f64, f64, f64)> {
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    for tok in &tokens {
+        let cleaned = tok.strip_suffix("mm").unwrap_or(tok);
+        let parts: Vec<&str> = cleaned.split('x').collect();
+        if parts.len() == 3
+            && let (Ok(w), Ok(d), Ok(h)) = (
+                parts[0].parse::<f64>(),
+                parts[1].parse::<f64>(),
+                parts[2].parse::<f64>(),
+            )
+            && w.is_finite()
+            && d.is_finite()
+            && h.is_finite()
+        {
+            return Some((w, d, h));
+        }
+    }
+    for win in tokens.windows(5) {
+        if win[1] == "x" && win[3] == "x" {
+            let a = win[0].strip_suffix("mm").unwrap_or(win[0]).parse::<f64>();
+            let b = win[2].strip_suffix("mm").unwrap_or(win[2]).parse::<f64>();
+            let c = win[4].strip_suffix("mm").unwrap_or(win[4]).parse::<f64>();
+            if let (Ok(w), Ok(d), Ok(h)) = (a, b, c) {
+                return Some((w, d, h));
+            }
+        }
+    }
+    None
+}
+
+fn parse_fastener_metric(lower: &str) -> Option<u32> {
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if let Some(rest) = tok.strip_prefix('m')
+            && rest.len() == 1
+            && let Ok(size) = rest.parse::<u32>()
+            && matches!(size, 2..=6 | 8)
+        {
+            return Some(size);
+        }
+    }
+    None
+}
+
+const fn iso_metric_clearance_mm(metric: u32) -> f64 {
+    match metric {
+        2 => 2.4,
+        4 => 4.5,
+        5 => 5.5,
+        6 => 6.6,
+        8 => 9.0,
+        _ => 3.4,
+    }
+}
+
+fn parse_fan_size_mm(lower: &str) -> Option<f64> {
+    if !lower.contains("fan") && !lower.contains("shroud") && !lower.contains("duct") {
+        return None;
+    }
+    for tok in lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '.')) {
+        if let Some(num) = tok.strip_suffix("mm")
+            && let Ok(v) = num.parse::<f64>()
+            && (40.0..=220.0).contains(&v)
+        {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn validate_revision_id_safe(revision_id: &str) -> Result<(), K3Error> {
+    if revision_id.is_empty()
+        || !revision_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "openscad_gate".to_owned(),
+            reason: format!("invalid revision_id '{revision_id}'"),
+        });
+    }
+    Ok(())
 }
 
 /// Configuration for [`OpenScadManifoldRecipe`].
@@ -230,6 +429,21 @@ impl OpenScadManifoldRecipe {
                      bracket_base();\n",
                 );
             }
+            CadAssemblyKind::Enclosure => {
+                scad.push_str(&Self::emit_enclosure_scad(
+                    60.0, 40.0, 24.0, 2.4, 2.0, None, false,
+                ));
+            }
+            CadAssemblyKind::VentShroud => {
+                scad.push_str(&Self::emit_vent_shroud_scad(
+                    80.0,
+                    80.0,
+                    28.0,
+                    2.4,
+                    Some(4),
+                    true,
+                ));
+            }
         }
 
         let spec = OpenScadCustomizerSpec {
@@ -238,12 +452,563 @@ impl OpenScadManifoldRecipe {
                 CadAssemblyKind::ThreadedConnector => "threaded_connector",
                 CadAssemblyKind::KnuckleHinge => "knuckle_hinge",
                 CadAssemblyKind::Bracket => "bracket_base",
+                CadAssemblyKind::Enclosure => "enclosure",
+                CadAssemblyKind::VentShroud => "vent_shroud",
             }
             .to_owned(),
             parameters: params,
         };
         spec.validate()?;
         Ok((spec, scad))
+    }
+
+    /// Parses natural-language dimensions (mm), fastener specs (`M2`–`M8`), chamfers/fillets,
+    /// ventilation shrouds/grilles, brackets/enclosures, mating threads, and print-in-place hinges.
+    #[must_use]
+    pub fn parse_prompt(prompt: &str) -> ParsedCadPrompt {
+        let lower = prompt.to_ascii_lowercase();
+        let kind = if lower.contains("hinge") || lower.contains("knuckle") {
+            CadAssemblyKind::KnuckleHinge
+        } else if lower.contains("thread")
+            || lower.contains("screw")
+            || lower.contains("nut")
+            || lower.contains("bolt")
+            || lower.contains("coupler")
+            || lower.contains("connector")
+        {
+            CadAssemblyKind::ThreadedConnector
+        } else if lower.contains("shroud")
+            || lower.contains("duct")
+            || lower.contains("fan")
+            || (lower.contains("vent") && !lower.contains("enclosure") && !lower.contains("case"))
+        {
+            CadAssemblyKind::VentShroud
+        } else if lower.contains("enclosure")
+            || lower.contains("housing")
+            || lower.contains("case")
+            || lower.contains("box")
+        {
+            CadAssemblyKind::Enclosure
+        } else {
+            CadAssemblyKind::Bracket
+        };
+
+        let fan_size_mm = parse_fan_size_mm(&lower);
+        let (default_w, default_d, default_h) = match kind {
+            CadAssemblyKind::VentShroud => {
+                let s = fan_size_mm.unwrap_or(80.0);
+                (s, s, 28.0)
+            }
+            CadAssemblyKind::Enclosure => (72.0, 48.0, 26.0),
+            CadAssemblyKind::KnuckleHinge => (48.0, 22.0, 6.4),
+            CadAssemblyKind::ThreadedConnector => (24.0, 24.0, 14.0),
+            CadAssemblyKind::Bracket => (48.0, 32.0, 4.0),
+        };
+        let (mut width_mm, mut depth_mm, mut height_mm) =
+            parse_triple_dimensions_mm(&lower).unwrap_or((default_w, default_d, default_h));
+        if let Some(w) = extract_keyword_mm(&lower, &["width", "wide"]) {
+            width_mm = w;
+        }
+        if let Some(d) = extract_keyword_mm(&lower, &["depth", "deep", "length", "long"]) {
+            depth_mm = d;
+        }
+        if let Some(h) = extract_keyword_mm(&lower, &["height", "tall"]) {
+            height_mm = h;
+        }
+        let wall_thickness_mm =
+            extract_keyword_mm(&lower, &["wall", "thickness", "thick"]).unwrap_or(2.4);
+        let chamfer_mm = extract_keyword_mm(&lower, &["chamfer"])
+            .unwrap_or(if lower.contains("chamfer") { 1.0 } else { 0.0 });
+        let fillet_mm = extract_keyword_mm(&lower, &["fillet", "radius"]).unwrap_or(
+            if lower.contains("fillet") || lower.contains("rounded") {
+                2.5
+            } else {
+                0.0
+            },
+        );
+        let fastener_metric = parse_fastener_metric(&lower);
+        let fastener_count = if fastener_metric.is_some() { 4 } else { 0 };
+        let include_grille = lower.contains("grille")
+            || lower.contains("grill")
+            || lower.contains("vent")
+            || lower.contains("slot")
+            || lower.contains("guard")
+            || kind == CadAssemblyKind::VentShroud;
+        let thread_diameter_mm = extract_keyword_mm(&lower, &["diameter", "dia", "bore"])
+            .unwrap_or(16.0)
+            .clamp(8.0, 60.0);
+        let thread_pitch_mm = extract_keyword_mm(&lower, &["pitch"])
+            .unwrap_or(2.5)
+            .clamp(1.2, 5.0);
+        let hinge_segments = if lower.contains("9 segment") || lower.contains("9-segment") {
+            9
+        } else if lower.contains("7 segment") || lower.contains("7-segment") {
+            7
+        } else {
+            5
+        };
+
+        ParsedCadPrompt {
+            kind,
+            width_mm: width_mm.clamp(8.0, 400.0),
+            depth_mm: depth_mm.clamp(8.0, 400.0),
+            height_mm: height_mm.clamp(2.0, 300.0),
+            wall_thickness_mm: wall_thickness_mm.clamp(1.2, 20.0),
+            fastener_metric,
+            fastener_count,
+            chamfer_mm: chamfer_mm.clamp(0.0, 6.0),
+            fillet_mm: fillet_mm.clamp(0.0, 16.0),
+            include_grille,
+            fan_size_mm,
+            thread_diameter_mm,
+            thread_pitch_mm,
+            hinge_segments,
+        }
+    }
+
+    fn emit_enclosure_scad(
+        w: f64,
+        d: f64,
+        h: f64,
+        wall: f64,
+        fillet: f64,
+        fastener_metric: Option<u32>,
+        include_grille: bool,
+    ) -> String {
+        let hole_d = fastener_metric.map_or(0.0, iso_metric_clearance_mm);
+        let r = fillet.min((w.min(d) * 0.25).max(0.0));
+        let slot_flag = if include_grille { "true" } else { "false" };
+        format!(
+            "module rounded_plate(pw, pd, ph, pr) {{\n\
+             \tif (pr > 0.1) {{\n\
+             \t\thull() {{\n\
+             \t\t\ttranslate([pr, pr, 0]) cylinder(r=pr, h=ph);\n\
+             \t\t\ttranslate([pw - pr, pr, 0]) cylinder(r=pr, h=ph);\n\
+             \t\t\ttranslate([pr, pd - pr, 0]) cylinder(r=pr, h=ph);\n\
+             \t\t\ttranslate([pw - pr, pd - pr, 0]) cylinder(r=pr, h=ph);\n\
+             \t\t}}\n\
+             \t}} else {{\n\
+             \t\tcube([pw, pd, ph]);\n\
+             \t}}\n\
+             }}\n\
+             module enclosure_base() {{\n\
+             \tdifference() {{\n\
+             \t\trounded_plate({w:.2}, {d:.2}, {h:.2}, {r:.2});\n\
+             \t\ttranslate([{wall:.2}, {wall:.2}, {wall:.2}])\n\
+             \t\t\trounded_plate({inner_w:.2}, {inner_d:.2}, {inner_h:.2}, {inner_r:.2});\n\
+             \t\tif ({hole_d:.2} > 0) {{\n\
+             \t\t\tfor (px = [{inset:.2}, {rx:.2}])\n\
+             \t\t\t\tfor (py = [{inset:.2}, {ry:.2}])\n\
+             \t\t\t\t\ttranslate([px, py, -0.02]) cylinder(d={hole_d:.2}, h={wall_cut:.2});\n\
+             \t\t}}\n\
+             \t\tif ({slot_flag}) {{\n\
+             \t\t\tfor (sx = [{sx0:.2}:6.0:{sx1:.2}])\n\
+             \t\t\t\ttranslate([sx, -0.02, {slot_z:.2}]) cube([2.4, {wall_cut:.2}, {slot_h:.2}]);\n\
+             \t\t}}\n\
+             \t}}\n\
+             }}\n\
+             module enclosure_lid() {{\n\
+             \tdifference() {{\n\
+             \t\trounded_plate({w:.2}, {d:.2}, {wall:.2}, {r:.2});\n\
+             \t\tif ({hole_d:.2} > 0) {{\n\
+             \t\t\tfor (px = [{inset:.2}, {rx:.2}])\n\
+             \t\t\t\tfor (py = [{inset:.2}, {ry:.2}])\n\
+             \t\t\t\t\ttranslate([px, py, -0.02]) cylinder(d={hole_d:.2}, h={wall_cut:.2});\n\
+             \t\t}}\n\
+             \t}}\n\
+             }}\n\
+             // Top-level lazy-union sub-objects\n\
+             enclosure_base();\n\
+             translate([{lid_x:.2}, 0, 0]) enclosure_lid();\n",
+            inner_w = (w - 2.0 * wall).max(2.0),
+            inner_d = (d - 2.0 * wall).max(2.0),
+            inner_h = h + 0.04,
+            inner_r = (r - wall).max(0.0),
+            inset = (wall + 3.0).min(w * 0.25),
+            rx = (w - (wall + 3.0).min(w * 0.25)).max(wall + 3.0),
+            ry = (d - (wall + 3.0).min(d * 0.25)).max(wall + 3.0),
+            wall_cut = wall + 0.06,
+            sx0 = (w * 0.25).max(wall + 2.0),
+            sx1 = (w * 0.75).max(wall + 4.0),
+            slot_z = (wall + 2.0).min((h - 4.0).max(wall)),
+            slot_h = (h * 0.45).max(3.0),
+            lid_x = w + 10.0,
+        )
+    }
+
+    fn emit_vent_shroud_scad(
+        w: f64,
+        d: f64,
+        h: f64,
+        wall: f64,
+        fastener_metric: Option<u32>,
+        include_grille: bool,
+    ) -> String {
+        let hole_d = fastener_metric.map_or(4.5, iso_metric_clearance_mm);
+        let bore = (w.min(d) - 2.0 * wall - 6.0).max(12.0);
+        let inset = (wall + 4.5).min(w.min(d) * 0.2);
+        let rx = w - inset;
+        let ry = d - inset;
+        let grille_block = if include_grille {
+            format!(
+                "for (gy = [-{g_lim:.2}:8.0:{g_lim:.2}])\n\
+                 \ttranslate([w_center - {bore_half:.2}, d_center + gy - 1.0, 0])\n\
+                 \t\tcube([{bore:.2}, 2.0, {wall:.2}]);\n",
+                g_lim = (bore * 0.35).max(4.0),
+                bore_half = bore * 0.5,
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "w_center = {wc:.2};\n\
+             d_center = {dc:.2};\n\
+             module shroud_body() {{\n\
+             \tunion() {{\n\
+             \t\tdifference() {{\n\
+             \t\t\tunion() {{\n\
+             \t\t\t\tcube([{w:.2}, {d:.2}, {flange_h:.2}]);\n\
+             \t\t\t\ttranslate([w_center, d_center, 0])\n\
+             \t\t\t\t\tcylinder(d1={outer_d1:.2}, d2={outer_d2:.2}, h={h:.2});\n\
+             \t\t\t}}\n\
+             \t\t\ttranslate([w_center, d_center, -0.02])\n\
+             \t\t\t\tcylinder(d1={bore:.2}, d2={bore_top:.2}, h={h_cut:.2});\n\
+             \t\t\tfor (px = [{inset:.2}, {rx:.2}])\n\
+             \t\t\t\tfor (py = [{inset:.2}, {ry:.2}])\n\
+             \t\t\t\t\ttranslate([px, py, -0.02]) cylinder(d={hole_d:.2}, h={flange_cut:.2});\n\
+             \t\t}}\n\
+             \t\t{grille_block}\n\
+             \t}}\n\
+             }}\n\
+             // Top-level lazy-union sub-object\n\
+             shroud_body();\n",
+            wc = w * 0.5,
+            dc = d * 0.5,
+            flange_h = wall.max(2.8),
+            outer_d1 = (bore + 2.0 * wall).min(w.min(d)),
+            outer_d2 = (bore * 0.85 + 2.0 * wall).max(16.0),
+            bore_top = (bore * 0.85).max(10.0),
+            h_cut = h + 0.04,
+            flange_cut = wall.max(2.8) + 0.04,
+        )
+    }
+
+    /// Synthesizes validated zero-warning `OpenSCAD` `2026.x` Customizer + `lazy-union` source
+    /// directly from a natural-language CAD prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] if derived Customizer metadata fails validation.
+    #[allow(clippy::too_many_lines)]
+    pub fn synthesize_from_prompt(
+        &self,
+        prompt: &str,
+        cfg: &OpenScadSpecConfig,
+    ) -> Result<(OpenScadCustomizerSpec, ParsedCadPrompt, String), K3Error> {
+        let parsed = Self::parse_prompt(prompt);
+        let effective_cfg = OpenScadSpecConfig {
+            kind: parsed.kind,
+            ..cfg.clone()
+        };
+        let params = vec![
+            CustomizerParam {
+                name: "nozzle_mm".to_owned(),
+                group: "Printing".to_owned(),
+                description: "Extruder nozzle diameter (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 0.2,
+                    max: 1.2,
+                    step: 0.05,
+                    default: effective_cfg.nozzle_mm,
+                },
+            },
+            CustomizerParam {
+                name: "layer_height_mm".to_owned(),
+                group: "Printing".to_owned(),
+                description: "Layer height (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 0.05,
+                    max: 0.6,
+                    step: 0.05,
+                    default: effective_cfg.layer_height_mm,
+                },
+            },
+            CustomizerParam {
+                name: "clearance_mm".to_owned(),
+                group: "Tolerances".to_owned(),
+                description: "Nominal mating clearance (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 0.05,
+                    max: 1.5,
+                    step: 0.05,
+                    default: effective_cfg.clearance_mm,
+                },
+            },
+            CustomizerParam {
+                name: "tolerance_mm".to_owned(),
+                group: "Tolerances".to_owned(),
+                description: "Dimensional compensation tolerance (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 0.0,
+                    max: 1.0,
+                    step: 0.05,
+                    default: effective_cfg.tolerance_mm,
+                },
+            },
+            CustomizerParam {
+                name: "part_width_mm".to_owned(),
+                group: "Dimensions".to_owned(),
+                description: "Nominal part width (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 8.0,
+                    max: 400.0,
+                    step: 1.0,
+                    default: parsed.width_mm,
+                },
+            },
+            CustomizerParam {
+                name: "part_depth_mm".to_owned(),
+                group: "Dimensions".to_owned(),
+                description: "Nominal part depth (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 8.0,
+                    max: 400.0,
+                    step: 1.0,
+                    default: parsed.depth_mm,
+                },
+            },
+            CustomizerParam {
+                name: "part_height_mm".to_owned(),
+                group: "Dimensions".to_owned(),
+                description: "Nominal part height (mm)".to_owned(),
+                kind: CustomizerParamKind::NumericRange {
+                    min: 2.0,
+                    max: 300.0,
+                    step: 1.0,
+                    default: parsed.height_mm,
+                },
+            },
+            CustomizerParam {
+                name: "hinge_angle_deg".to_owned(),
+                group: "Kinematics".to_owned(),
+                description: "Articulation angle (deg)".to_owned(),
+                kind: CustomizerParamKind::IntegerRange {
+                    min: 0,
+                    max: 180,
+                    step: 5,
+                    default: i32::try_from(effective_cfg.hinge_angle_deg.min(180)).unwrap_or(0),
+                },
+            },
+            CustomizerParam {
+                name: "fit_coupon_mode".to_owned(),
+                group: "Tolerances".to_owned(),
+                description: "Emit mating male/female fit coupon".to_owned(),
+                kind: CustomizerParamKind::Boolean {
+                    default: effective_cfg.fit_coupon_mode,
+                },
+            },
+        ];
+
+        let mut scad = format!(
+            "// Generated by jero-engine OpenScadManifoldRecipe::synthesize_from_prompt ({})\n\
+             /* [Printing] */\n\
+             nozzle_mm = {:.2}; // [0.2:0.05:1.2]\n\
+             layer_height_mm = {:.2}; // [0.05:0.05:0.6]\n\
+             /* [Tolerances] */\n\
+             clearance_mm = {:.2}; // [0.05:0.05:1.5]\n\
+             tolerance_mm = {:.2}; // [0.0:0.05:1.0]\n\
+             fit_coupon_mode = {};\n\
+             /* [Dimensions] */\n\
+             part_width_mm = {:.2}; // [8:1:400]\n\
+             part_depth_mm = {:.2}; // [8:1:400]\n\
+             part_height_mm = {:.2}; // [2:1:300]\n\
+             /* [Kinematics] */\n\
+             hinge_angle_deg = {}; // [0:5:180]\n\
+             /* [Hidden] */\n\
+             $fn = 36;\n\
+             epsilon = 0.02;\n\n",
+            effective_cfg.revision_id,
+            effective_cfg.nozzle_mm,
+            effective_cfg.layer_height_mm,
+            effective_cfg.clearance_mm,
+            effective_cfg.tolerance_mm,
+            effective_cfg.fit_coupon_mode,
+            parsed.width_mm,
+            parsed.depth_mm,
+            parsed.height_mm,
+            effective_cfg.hinge_angle_deg.min(180),
+        );
+
+        let body = match parsed.kind {
+            CadAssemblyKind::ThreadedConnector => {
+                let d = parsed.thread_diameter_mm;
+                let pitch = parsed.thread_pitch_mm;
+                let len = parsed.height_mm.clamp(6.0, 40.0);
+                format!(
+                    "module helical_ridge(major_d, thread_pitch, length, depth, clearance = 0) {{\n\
+                     \tminor_r = major_d / 2 - depth - 0.25;\n\
+                     \tturns = length / thread_pitch;\n\
+                     \tslices = max(24, ceil(turns * 12));\n\
+                     \tcrest_half = thread_pitch * 0.16;\n\
+                     \tintersection() {{\n\
+                     \t\tcylinder(d = major_d + 2 * clearance - 0.04, h = length);\n\
+                     \t\tlinear_extrude(height = length, twist = -360 * turns, slices = slices, convexity = 12)\n\
+                     \t\t\toffset(delta = clearance)\n\
+                     \t\t\t\tpolygon([[minor_r, -thread_pitch * 0.36], [major_d / 2, -crest_half], [major_d / 2, crest_half], [minor_r, thread_pitch * 0.36]]);\n\
+                     \t}}\n\
+                     }}\n\
+                     module male_thread(major_d = {d:.2}, thread_pitch = {pitch:.2}, length = {len:.2}, depth = 0.75, clearance = 0) {{\n\
+                     \tunion() {{\n\
+                     \t\tcylinder(d = major_d - 2 * depth + 2 * clearance, h = length);\n\
+                     \t\thelical_ridge(major_d, thread_pitch, length, depth, clearance);\n\
+                     \t}}\n\
+                     }}\n\
+                     module female_thread_body(major_d = {d:.2}, thread_pitch = {pitch:.2}, length = {len:.2}, depth = 0.75, wall = {wall:.2}) {{\n\
+                     \tdifference() {{\n\
+                     \t\tcylinder(d = major_d + 2 * wall, h = length);\n\
+                     \t\ttranslate([0, 0, -epsilon])\n\
+                     \t\t\tmale_thread(major_d = major_d, thread_pitch = thread_pitch, length = length + 2 * epsilon, depth = depth, clearance = clearance_mm);\n\
+                     \t\ttranslate([0, 0, -epsilon])\n\
+                     \t\t\tcylinder(d1 = major_d + 2 * clearance_mm + 1.2, d2 = major_d - 2 * depth + 2 * clearance_mm, h = min(1.2, length / 4) + epsilon);\n\
+                     \t}}\n\
+                     }}\n\
+                     // Top-level lazy-union sub-objects\n\
+                     union() {{\n\
+                     \tcylinder(d = {flange_d:.2}, h = 3.0);\n\
+                     \ttranslate([0, 0, 2.98]) male_thread();\n\
+                     }}\n\
+                     translate([{offset_x:.2}, 0, 0]) female_thread_body();\n",
+                    wall = parsed.wall_thickness_mm.max(2.4),
+                    flange_d = d + 8.0,
+                    offset_x = if effective_cfg.fit_coupon_mode {
+                        d + 14.0
+                    } else {
+                        d + 18.0
+                    },
+                )
+            }
+            CadAssemblyKind::KnuckleHinge => {
+                let hlen = parsed.width_mm.clamp(24.0, 120.0);
+                let ldepth = parsed.depth_mm.clamp(12.0, 60.0);
+                let segs = parsed.hinge_segments;
+                format!(
+                    "barrel_d = 6.4;\n\
+                     pin_d = 3.2;\n\
+                     leaf_t = 2.0;\n\
+                     seg_gap = 0.40;\n\
+                     segs = {segs};\n\
+                     seg_len = ({hlen:.2} - (segs - 1) * seg_gap) / segs;\n\
+                     function seg_start(i) = -{hlen_half:.2} + i * (seg_len + seg_gap);\n\
+                     module x_cyl(l, r, f = $fn) {{ rotate([0, 90, 0]) cylinder(h = l, r = r, $fn = f); }}\n\
+                     module fixed_leaf() {{\n\
+                     \tunion() {{\n\
+                     \t\ttranslate([-{hlen_half:.2}, -barrel_d / 2 - {ldepth:.2}, 0]) cube([{hlen:.2}, {ldepth:.2}, leaf_t]);\n\
+                     \t\ttranslate([-{hlen_half:.2}, 0, barrel_d / 2]) x_cyl({hlen:.2}, pin_d / 2, 8);\n\
+                     \t\tfor (i = [0 : segs - 1]) if (i % 2 == 0) {{\n\
+                     \t\t\thull() {{\n\
+                     \t\t\t\ttranslate([seg_start(i), 0, barrel_d / 2]) x_cyl(seg_len, barrel_d / 2);\n\
+                     \t\t\t\ttranslate([seg_start(i), -barrel_d / 2 - 1, 0]) cube([seg_len, 1, leaf_t]);\n\
+                     \t\t\t}}\n\
+                     \t\t}}\n\
+                     \t}}\n\
+                     }}\n\
+                     module moving_leaf() {{\n\
+                     \tunion() {{\n\
+                     \t\ttranslate([-{hlen_half:.2}, barrel_d / 2, 0]) cube([{hlen:.2}, {ldepth:.2}, leaf_t]);\n\
+                     \t\tfor (i = [0 : segs - 1]) if (i % 2 == 1) {{\n\
+                     \t\t\tdifference() {{\n\
+                     \t\t\t\thull() {{\n\
+                     \t\t\t\t\ttranslate([seg_start(i), 0, barrel_d / 2]) x_cyl(seg_len, barrel_d / 2);\n\
+                     \t\t\t\t\ttranslate([seg_start(i), barrel_d / 2, 0]) cube([seg_len, 1, leaf_t]);\n\
+                     \t\t\t\t}}\n\
+                     \t\t\t\ttranslate([seg_start(i) - epsilon, 0, barrel_d / 2]) x_cyl(seg_len + 2 * epsilon, pin_d / 2 + clearance_mm, 32);\n\
+                     \t\t\t}}\n\
+                     \t\t}}\n\
+                     \t}}\n\
+                     }}\n\
+                     // Top-level lazy-union sub-objects\n\
+                     fixed_leaf();\n\
+                     translate([0, 0, barrel_d / 2]) rotate([hinge_angle_deg, 0, 0]) translate([0, 0, -barrel_d / 2]) moving_leaf();\n",
+                    hlen_half = hlen * 0.5,
+                )
+            }
+            CadAssemblyKind::Enclosure => Self::emit_enclosure_scad(
+                parsed.width_mm,
+                parsed.depth_mm,
+                parsed.height_mm,
+                parsed.wall_thickness_mm,
+                parsed.fillet_mm,
+                parsed.fastener_metric,
+                parsed.include_grille,
+            ),
+            CadAssemblyKind::VentShroud => Self::emit_vent_shroud_scad(
+                parsed.width_mm,
+                parsed.depth_mm,
+                parsed.height_mm,
+                parsed.wall_thickness_mm,
+                parsed.fastener_metric,
+                parsed.include_grille,
+            ),
+            CadAssemblyKind::Bracket => {
+                let w = parsed.width_mm;
+                let d = parsed.depth_mm;
+                let t = parsed.height_mm.max(parsed.wall_thickness_mm).min(24.0);
+                let hole_d = parsed.fastener_metric.map_or(0.0, iso_metric_clearance_mm);
+                let fillet = parsed.fillet_mm.min(w.min(d) * 0.25);
+                let chamf = parsed.chamfer_mm.min(t * 0.35);
+                let inset = (t + 4.0).min(w.min(d) * 0.22);
+                format!(
+                    "module bracket_plate() {{\n\
+                     \tdifference() {{\n\
+                     \t\tif ({fillet:.2} > 0.1) {{\n\
+                     \t\t\thull() {{\n\
+                     \t\t\t\ttranslate([{fillet:.2}, {fillet:.2}, 0]) cylinder(r={fillet:.2}, h={t:.2});\n\
+                     \t\t\t\ttranslate([{fx:.2}, {fillet:.2}, 0]) cylinder(r={fillet:.2}, h={t:.2});\n\
+                     \t\t\t\ttranslate([{fillet:.2}, {fy:.2}, 0]) cylinder(r={fillet:.2}, h={t:.2});\n\
+                     \t\t\t\ttranslate([{fx:.2}, {fy:.2}, 0]) cylinder(r={fillet:.2}, h={t:.2});\n\
+                     \t\t\t}}\n\
+                     \t\t}} else {{\n\
+                     \t\t\tcube([{w:.2}, {d:.2}, {t:.2}]);\n\
+                     \t\t}}\n\
+                     \t\tif ({hole_d:.2} > 0) {{\n\
+                     \t\t\tfor (px = [{inset:.2}, {rx:.2}])\n\
+                     \t\t\t\tfor (py = [{inset:.2}, {ry:.2}]) {{\n\
+                     \t\t\t\t\ttranslate([px, py, -epsilon]) cylinder(d={hole_d:.2}, h={t_cut:.2});\n\
+                     \t\t\t\t\tif ({chamf:.2} > 0.05)\n\
+                     \t\t\t\t\t\ttranslate([px, py, {cz:.2}]) cylinder(d1={hole_d:.2}, d2={cd:.2}, h={ch:.2});\n\
+                     \t\t\t\t}}\n\
+                     \t\t}}\n\
+                     \t}}\n\
+                     }}\n\
+                     // Top-level lazy-union sub-object\n\
+                     bracket_plate();\n",
+                    fx = (w - fillet).max(fillet + 0.1),
+                    fy = (d - fillet).max(fillet + 0.1),
+                    rx = (w - inset).max(inset),
+                    ry = (d - inset).max(inset),
+                    t_cut = t + 0.04,
+                    cz = (t - chamf).max(0.0),
+                    cd = hole_d + 2.0 * chamf,
+                    ch = chamf + 0.02,
+                )
+            }
+        };
+        scad.push_str(&body);
+
+        let spec = OpenScadCustomizerSpec {
+            schema_version: 1,
+            module_name: match parsed.kind {
+                CadAssemblyKind::ThreadedConnector => "threaded_connector",
+                CadAssemblyKind::KnuckleHinge => "knuckle_hinge",
+                CadAssemblyKind::Bracket => "bracket_base",
+                CadAssemblyKind::Enclosure => "enclosure",
+                CadAssemblyKind::VentShroud => "vent_shroud",
+            }
+            .to_owned(),
+            parameters: params,
+        };
+        spec.validate()?;
+        Ok((spec, parsed, scad))
     }
 }
 
@@ -404,6 +1169,12 @@ impl OpenScadCliGate {
         if is_3mf && self.policy.enable_lazy_union {
             args.push("--enable".to_owned());
             args.push("lazy-union".to_owned());
+        } else if !is_3mf
+            && output_path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("stl"))
+        {
+            args.push("--export-format=binstl".to_owned());
         }
         args.push("-o".to_owned());
         args.push(output_path.display().to_string());
@@ -430,12 +1201,222 @@ impl OpenScadCliGate {
             "--backend=Manifold".to_owned(),
             "--autocenter".to_owned(),
             "--viewall".to_owned(),
+            "--imgsize=640,480".to_owned(),
             format!("--camera={camera}"),
             "--projection=o".to_owned(),
             "-o".to_owned(),
             output_png.display().to_string(),
             input_path.display().to_string(),
         ]
+    }
+
+    /// Discovers a host `OpenSCAD` binary candidate (`OPENSCAD_BIN`, `PATH`, or common prefixes).
+    #[must_use]
+    pub fn discover_openscad_binary() -> Option<PathBuf> {
+        if let Some(raw) = std::env::var_os("OPENSCAD_BIN") {
+            if raw.is_empty() {
+                return None;
+            }
+            let p = PathBuf::from(raw);
+            return p.is_file().then_some(p);
+        }
+        if let Some(paths) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&paths) {
+                let candidate = dir.join("openscad");
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+        for fixed in [
+            "/opt/homebrew/bin/openscad",
+            "/usr/local/bin/openscad",
+            "/usr/bin/openscad",
+        ] {
+            let p = PathBuf::from(fixed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    fn run_command_bounded(
+        bin: &Path,
+        args: &[String],
+        timeout: Duration,
+    ) -> Result<(bool, String), K3Error> {
+        let mut child = Command::new(bin)
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| K3Error::CapabilityMismatch {
+                architecture: "openscad_gate".to_owned(),
+                reason: format!("failed to spawn {}: {e}", bin.display()),
+            })?;
+        let mut stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let mut stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st,
+                Ok(None) => {
+                    if start.elapsed() >= timeout {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        if let Some(h) = stdout_handle.take() {
+                            let _ = h.join();
+                        }
+                        if let Some(h) = stderr_handle.take() {
+                            let _ = h.join();
+                        }
+                        return Err(K3Error::CapabilityMismatch {
+                            architecture: "openscad_gate".to_owned(),
+                            reason: format!(
+                                "OpenSCAD invocation timed out after {}s",
+                                timeout.as_secs()
+                            ),
+                        });
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => {
+                    return Err(K3Error::CapabilityMismatch {
+                        architecture: "openscad_gate".to_owned(),
+                        reason: format!("failed waiting on OpenSCAD process: {e}"),
+                    });
+                }
+            }
+        };
+        let stdout_bytes = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr_bytes = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        if !combined.is_empty() && !stderr_bytes.is_empty() {
+            combined.push('\n');
+        }
+        combined.push_str(&String::from_utf8_lossy(&stderr_bytes));
+        Ok((status.success(), combined))
+    }
+
+    /// Probes `bin --version` and enforces `>= 2026.x`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] if invocation fails or version is `< 2026`.
+    pub fn probe_version(&self, bin: &Path) -> Result<String, K3Error> {
+        let args = vec!["--version".to_owned()];
+        let (ok, out) = Self::run_command_bounded(bin, &args, Duration::from_secs(10))?;
+        let trimmed = out.trim().to_owned();
+        if !ok {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "openscad_gate".to_owned(),
+                reason: format!("OpenSCAD --version failed: {trimmed}"),
+            });
+        }
+        let _ = Self::validate_version_output(&trimmed)?;
+        Ok(trimmed)
+    }
+
+    /// Executes live `OpenSCAD >= 2026.x` Manifold rendering producing `.stl`, `lazy-union` `.3mf`,
+    /// and 4 orthographic PNG views (`iso`, `top`, `front`, `right`) under strict compiler-log gating.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] on missing/old binary, timeout, non-zero exit,
+    /// warning/error diagnostic, or empty export artifact.
+    pub fn render_scad_live(
+        &self,
+        bin: &Path,
+        scad_source: &str,
+        work_dir: &Path,
+        revision_id: &str,
+    ) -> Result<OpenScadRenderArtifacts, K3Error> {
+        validate_revision_id_safe(revision_id)?;
+        let openscad_version = self.probe_version(bin)?;
+        std::fs::create_dir_all(work_dir).map_err(|e| K3Error::CapabilityMismatch {
+            architecture: "openscad_gate".to_owned(),
+            reason: format!("failed to create OpenSCAD work_dir: {e}"),
+        })?;
+        let timeout = Duration::from_secs(self.policy.timeout_seconds.max(1));
+        let scad_path = work_dir.join(format!("out.{revision_id}.scad"));
+        let stl_path = work_dir.join(format!("out.{revision_id}.stl"));
+        let threemf_path = work_dir.join(format!("out.{revision_id}.3mf"));
+        std::fs::write(&scad_path, scad_source).map_err(|e| K3Error::CapabilityMismatch {
+            architecture: "openscad_gate".to_owned(),
+            reason: format!("failed to write {}: {e}", scad_path.display()),
+        })?;
+
+        let render_artifact = |args: &[String], out_path: &Path| -> Result<Vec<u8>, K3Error> {
+            let (ok, log) = Self::run_command_bounded(bin, args, timeout)?;
+            if !ok {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "openscad_gate".to_owned(),
+                    reason: format!("OpenSCAD exited non-zero: {log}"),
+                });
+            }
+            let bytes = std::fs::read(out_path).map_err(|e| K3Error::CapabilityMismatch {
+                architecture: "openscad_gate".to_owned(),
+                reason: format!("missing OpenSCAD export {}: {e}", out_path.display()),
+            })?;
+            Self::verify_compiler_log(&log, bytes.len())?;
+            Ok(bytes)
+        };
+
+        let stl_args = self.build_render_args(Some(&scad_path), &stl_path, false);
+        let stl_bytes = render_artifact(&stl_args, &stl_path)?;
+
+        let threemf_args = self.build_render_args(Some(&scad_path), &threemf_path, true);
+        let threemf_bytes = render_artifact(&threemf_args, &threemf_path)?;
+
+        let iso_path = work_dir.join(format!("preview.{revision_id}.iso.png"));
+        let top_path = work_dir.join(format!("preview.{revision_id}.top.png"));
+        let front_path = work_dir.join(format!("preview.{revision_id}.front.png"));
+        let right_path = work_dir.join(format!("preview.{revision_id}.right.png"));
+
+        let iso_png = render_artifact(
+            &self.build_ortho_png_args(&scad_path, &iso_path, "iso"),
+            &iso_path,
+        )?;
+        let top_png = render_artifact(
+            &self.build_ortho_png_args(&scad_path, &top_path, "top"),
+            &top_path,
+        )?;
+        let front_png = render_artifact(
+            &self.build_ortho_png_args(&scad_path, &front_path, "front"),
+            &front_path,
+        )?;
+        let right_png = render_artifact(
+            &self.build_ortho_png_args(&scad_path, &right_path, "right"),
+            &right_path,
+        )?;
+
+        Ok(OpenScadRenderArtifacts {
+            openscad_version,
+            stl_bytes,
+            threemf_bytes,
+            iso_png,
+            top_png,
+            front_png,
+            right_png,
+        })
     }
 
     /// Strict fail-closed compiler log gate rejecting `ERROR:`, `WARNING:`, assertions, unknown
@@ -519,6 +1500,133 @@ pub fn encode_binary_stl(triangles: &[[[f32; 3]; 3]]) -> Vec<u8> {
         out.extend_from_slice(&0_u16.to_le_bytes());
     }
     out
+}
+
+/// Parses binary or ASCII STL bytes into a validated finite triangle soup.
+///
+/// Binary STL detection checks exact length `84 + tri_count * 50 == bytes.len()` first so binary
+/// headers beginning with `"solid"` are handled accurately.
+///
+/// # Errors
+///
+/// Returns [`K3Error::TensorBoundsError`] if the payload is empty, truncated, or contains non-finite vertices.
+pub fn parse_stl_triangles(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>, K3Error> {
+    if bytes.len() >= 84 {
+        let tri_count = u32::from_le_bytes([bytes[80], bytes[81], bytes[82], bytes[83]]) as usize;
+        if let Some(expected) = tri_count.checked_mul(50).and_then(|n| n.checked_add(84))
+            && expected == bytes.len()
+        {
+            if tri_count == 0 {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "stl_binary".to_owned(),
+                    offset: 80,
+                    byte_len: bytes.len(),
+                    buffer_len: 84,
+                    reason: "STL contains 0 triangles".to_owned(),
+                });
+            }
+            let mut tris = Vec::with_capacity(tri_count);
+            for i in 0..tri_count {
+                let base = 84 + i * 50 + 12; // skip 3xf32 facet normal
+                let mut tri = [[0.0_f32; 3]; 3];
+                for (vi, vert) in tri.iter_mut().enumerate() {
+                    for (ci, coord) in vert.iter_mut().enumerate() {
+                        let o = base + (vi * 3 + ci) * 4;
+                        let val = f32::from_le_bytes([
+                            bytes[o],
+                            bytes[o + 1],
+                            bytes[o + 2],
+                            bytes[o + 3],
+                        ]);
+                        if !val.is_finite() {
+                            return Err(K3Error::TensorBoundsError {
+                                tensor_name: "stl_binary".to_owned(),
+                                offset: o,
+                                byte_len: 4,
+                                buffer_len: bytes.len(),
+                                reason: "STL vertex coordinate is non-finite".to_owned(),
+                            });
+                        }
+                        *coord = val;
+                    }
+                }
+                tris.push(tri);
+            }
+            return Ok(tris);
+        }
+    }
+
+    let text = std::str::from_utf8(bytes).map_err(|_| K3Error::TensorBoundsError {
+        tensor_name: "stl_ascii".to_owned(),
+        offset: 0,
+        byte_len: bytes.len(),
+        buffer_len: bytes.len(),
+        reason: "STL payload is neither valid binary STL nor UTF-8 ASCII STL".to_owned(),
+    })?;
+    let mut tris = Vec::new();
+    let mut current: Vec<[f32; 3]> = Vec::with_capacity(3);
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("vertex") {
+            let mut coords = rest
+                .split_whitespace()
+                .map(|s| s.parse::<f32>().ok().filter(|v| v.is_finite()));
+            let (Some(Some(x)), Some(Some(y)), Some(Some(z))) =
+                (coords.next(), coords.next(), coords.next())
+            else {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "stl_ascii".to_owned(),
+                    offset: 0,
+                    byte_len: trimmed.len(),
+                    buffer_len: bytes.len(),
+                    reason: format!("invalid ASCII STL vertex line: '{trimmed}'"),
+                });
+            };
+            current.push([x, y, z]);
+            if current.len() == 3 {
+                tris.push([current[0], current[1], current[2]]);
+                current.clear();
+            }
+        }
+    }
+    if tris.is_empty() || !current.is_empty() {
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "stl_ascii".to_owned(),
+            offset: 0,
+            byte_len: bytes.len(),
+            buffer_len: bytes.len(),
+            reason: "ASCII STL is empty or has incomplete facet".to_owned(),
+        });
+    }
+    Ok(tris)
+}
+
+/// Welds coincident vertices on a `1e-4 mm` grid into `(unique_vertices, triangle_indices)` for
+/// 2-manifold edge parity checks.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn index_triangle_soup(triangles: &[[[f32; 3]; 3]]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) {
+    let mut map: BTreeMap<[i64; 3], u32> = BTreeMap::new();
+    let mut verts: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::with_capacity(triangles.len());
+    for tri in triangles {
+        let mut idx = [0_u32; 3];
+        for (k, &v) in tri.iter().enumerate() {
+            let key = [
+                (f64::from(v[0]) * 100_000.0).round() as i64,
+                (f64::from(v[1]) * 100_000.0).round() as i64,
+                (f64::from(v[2]) * 100_000.0).round() as i64,
+            ];
+            let next_id = u32::try_from(verts.len()).unwrap_or(u32::MAX);
+            let id = *map.entry(key).or_insert_with(|| {
+                verts.push(v);
+                next_id
+            });
+            idx[k] = id;
+        }
+        indices.push(idx);
+    }
+    (verts, indices)
 }
 
 /// Parses a closed unit/arbitrary axis-aligned box triangle soup for testing and DFM checks.
@@ -851,5 +1959,153 @@ mod tests {
             .diff_meshes("v01", &a, "v02", &bigger, 1.0)
             .expect("changed diff");
         assert!(changed.added_volume_mm3 > 0.0);
+    }
+
+    #[test]
+    fn prompt_synthesis_and_stl_roundtrip_parse_all_primitives() {
+        let recipe = OpenScadManifoldRecipe::new();
+        let cfg = OpenScadSpecConfig::default();
+
+        let (enc_spec, enc_parsed, enc_src) = recipe
+            .synthesize_from_prompt(
+                "electronics enclosure 80x50x30mm wall 2.5mm with M3 fasteners, rounded fillet 3mm and vent grille",
+                &cfg,
+            )
+            .expect("enclosure prompt");
+        assert_eq!(enc_spec.module_name, "enclosure");
+        assert_eq!(enc_parsed.kind, CadAssemblyKind::Enclosure);
+        assert_eq!(enc_parsed.fastener_metric, Some(3));
+        assert!(enc_parsed.include_grille);
+        assert!(enc_src.contains("/* [Dimensions] */"));
+        assert!(enc_src.contains("enclosure_base();"));
+
+        let (_, shroud_parsed, shroud_src) = recipe
+            .synthesize_from_prompt(
+                "120mm fan ventilation shroud with M4 holes and finger guard grille",
+                &cfg,
+            )
+            .expect("shroud prompt");
+        assert_eq!(shroud_parsed.kind, CadAssemblyKind::VentShroud);
+        assert_eq!(shroud_parsed.fan_size_mm, Some(120.0));
+        assert_eq!(shroud_parsed.fastener_metric, Some(4));
+        assert!(shroud_src.contains("shroud_body();"));
+
+        let (_, brk_parsed, brk_src) = recipe
+            .synthesize_from_prompt(
+                "mounting bracket 60x40x6mm with M5 holes and chamfer 1.5mm",
+                &cfg,
+            )
+            .expect("bracket prompt");
+        assert_eq!(brk_parsed.kind, CadAssemblyKind::Bracket);
+        assert_eq!(brk_parsed.fastener_metric, Some(5));
+        assert!(brk_src.contains("bracket_plate();"));
+
+        let (_, thr_parsed, thr_src) = recipe
+            .synthesize_from_prompt(
+                "mating threaded connector diameter 18mm pitch 2.5mm height 14mm",
+                &cfg,
+            )
+            .expect("thread prompt");
+        assert_eq!(thr_parsed.kind, CadAssemblyKind::ThreadedConnector);
+        assert!(thr_src.contains("helical_ridge"));
+
+        let (_, hng_parsed, hng_src) = recipe
+            .synthesize_from_prompt("print-in-place knuckle hinge 48x22x6mm 7 segment", &cfg)
+            .expect("hinge prompt");
+        assert_eq!(hng_parsed.kind, CadAssemblyKind::KnuckleHinge);
+        assert_eq!(hng_parsed.hinge_segments, 7);
+        assert!(hng_src.contains("moving_leaf()"));
+
+        // Binary STL round-trip.
+        let tris = build_box_triangles([0.0, 0.0, 0.0], [10.0, 8.0, 4.0]);
+        let bin = encode_binary_stl(&tris);
+        let parsed_bin = parse_stl_triangles(&bin).expect("parse binary stl");
+        assert_eq!(parsed_bin.len(), 12);
+        let (_, idx) = index_triangle_soup(&parsed_bin);
+        assert_eq!(idx.len(), 12);
+
+        // ASCII STL round-trip.
+        let ascii = b"solid unit\n\
+            facet normal 0 0 1\n\
+              outer loop\n\
+                vertex 0 0 0\n\
+                vertex 1 0 0\n\
+                vertex 0 1 0\n\
+              endloop\n\
+            endfacet\n\
+            endsolid unit\n";
+        let parsed_ascii = parse_stl_triangles(ascii).expect("parse ascii stl");
+        assert_eq!(parsed_ascii.len(), 1);
+        assert!(parse_stl_triangles(b"solid empty\nendsolid empty\n").is_err());
+    }
+
+    #[cfg(feature = "jero-kernels-rvv")]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn live_openscad_2026_renders_prompt_parts_and_passes_dfm() {
+        let Some(bin) = OpenScadCliGate::discover_openscad_binary() else {
+            return;
+        };
+        let gate = OpenScadCliGate::default();
+        if gate.probe_version(&bin).is_err() {
+            return;
+        }
+        let recipe = OpenScadManifoldRecipe::new();
+        let cfg = OpenScadSpecConfig::default();
+        let unique = format!(
+            "jero-engine-cad-live-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let work_dir = std::env::temp_dir().join(unique);
+        let verifier = PrintabilityDfmVerifier::new();
+
+        for (rev, prompt) in [
+            (
+                "v01",
+                "mounting bracket 40x24x6mm with M4 holes and chamfer 1.0mm fillet 2.0mm",
+            ),
+            (
+                "v02",
+                "electronics enclosure 56x40x24mm wall 2.4mm with M3 fasteners rounded vent grille",
+            ),
+            (
+                "v03",
+                "80mm fan ventilation shroud height 22mm with M4 holes and grille",
+            ),
+            (
+                "v04",
+                "mating threaded connector diameter 14mm pitch 2.5mm height 12mm",
+            ),
+            ("v05", "print-in-place knuckle hinge 48x20x6.4mm 5 segment"),
+        ] {
+            let (_, _, scad) = recipe.synthesize_from_prompt(prompt, &cfg).expect("synth");
+            let rendered = gate
+                .render_scad_live(&bin, &scad, &work_dir, rev)
+                .unwrap_or_else(|e| panic!("live OpenSCAD failed for {rev} ({prompt}): {e}"));
+            assert!(rendered.openscad_version.contains("2026"));
+            assert_ne!(rendered.stl_bytes, [] as [u8; 0]);
+            assert_ne!(rendered.threemf_bytes, [] as [u8; 0]);
+            for (_angle, png) in rendered.ortho_entries() {
+                assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+            }
+            let tris = parse_stl_triangles(&rendered.stl_bytes).expect("parse rendered stl");
+            let (_, indices) = index_triangle_soup(&tris);
+            let (report, _segs) = verifier
+                .verify_assembly(
+                    &tris,
+                    &[],
+                    &indices,
+                    PrintMaterial::Petg,
+                    0.4,
+                    0.2,
+                    2.0,
+                    1.0,
+                )
+                .expect("dfm verify");
+            assert!(report.is_two_manifold, "mesh for {rev} must be 2-manifold");
+        }
+        let _ = std::fs::remove_dir_all(&work_dir);
     }
 }
