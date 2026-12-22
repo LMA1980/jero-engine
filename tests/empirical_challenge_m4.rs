@@ -26,6 +26,18 @@ use jero_core::ipc::shm::{DEFAULT_LIMIT_MEMLOCK_BYTES, SharedMemoryArena};
 use zerocopy::{FromBytes, IntoBytes};
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_jero-engine");
+static SOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn short_socket_path(name: &str) -> std::path::PathBuf {
+    let candidate = std::env::temp_dir().join(name);
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        let pid = std::process::id();
+        let seq = SOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::path::PathBuf::from(format!("/tmp/je_m4_{pid}_{seq}.sock"))
+    }
+}
 
 /// Helper to create a dummy valid model file
 fn create_dummy_model(name: &str) -> std::path::PathBuf {
@@ -58,7 +70,7 @@ fn test_challenge_exit_0_variants() {
     assert_eq!(res.status.code(), Some(0));
 
     // 1.3 Clean shutdown on socket EOF (Supervisor closes socket)
-    let sock_path = std::env::temp_dir().join("k3_worker_eof_test.sock");
+    let sock_path = short_socket_path("k3_worker_eof_test.sock");
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -98,7 +110,7 @@ fn test_challenge_exit_0_variants() {
     );
 
     // 1.4 Clean shutdown on SIGINT (Ctrl+C)
-    let sock_path_sigint = std::env::temp_dir().join("k3_worker_sigint_test.sock");
+    let sock_path_sigint = short_socket_path("k3_worker_sigint_test.sock");
     if sock_path_sigint.exists() {
         let _ = std::fs::remove_file(&sock_path_sigint);
     }
@@ -141,7 +153,7 @@ fn test_challenge_exit_0_variants() {
     );
 
     // 1.5 Clean shutdown on SIGTERM
-    let sock_path_sigterm = std::env::temp_dir().join("k3_worker_sigterm_test.sock");
+    let sock_path_sigterm = short_socket_path("k3_worker_sigterm_test.sock");
     if sock_path_sigterm.exists() {
         let _ = std::fs::remove_file(&sock_path_sigterm);
     }
@@ -556,7 +568,7 @@ fn test_challenge_exit_12_resource_exhausted() {
 #[test]
 fn test_challenge_exit_13_protocol_error() {
     let model_path = create_dummy_model("k3_worker_exit13_model.gguf");
-    let sock_path = std::env::temp_dir().join("k3_worker_exit13.sock");
+    let sock_path = short_socket_path("k3_worker_exit13.sock");
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }
@@ -599,7 +611,7 @@ fn test_challenge_exit_13_protocol_error() {
     );
 
     // 6.2 ForwardPassCommand sent before AttachArenaCommand
-    let sock_path2 = std::env::temp_dir().join("k3_worker_exit13_noarena.sock");
+    let sock_path2 = short_socket_path("k3_worker_exit13_noarena.sock");
     if sock_path2.exists() {
         let _ = std::fs::remove_file(&sock_path2);
     }
@@ -665,8 +677,8 @@ fn test_challenge_concurrent_workers_shared_lock() {
     let model_path = create_dummy_model("k3_worker_shared_concurrent_model.gguf");
     let m_str = model_path.to_str().unwrap();
 
-    let sock1 = std::env::temp_dir().join("k3_worker_sh1.sock");
-    let sock2 = std::env::temp_dir().join("k3_worker_sh2.sock");
+    let sock1 = short_socket_path("k3_worker_sh1.sock");
+    let sock2 = short_socket_path("k3_worker_sh2.sock");
     if sock1.exists() {
         let _ = std::fs::remove_file(&sock1);
     }
@@ -744,7 +756,7 @@ fn test_challenge_concurrent_workers_shared_lock() {
 #[test]
 fn test_challenge_e2e_prefill_and_decode_pipeline() {
     let model_path = create_dummy_model("k3_worker_e2e_full_pipeline.gguf");
-    let sock_path = std::env::temp_dir().join("k3_worker_e2e_full_pipeline.sock");
+    let sock_path = short_socket_path("k3_worker_e2e_full_pipeline.sock");
     if sock_path.exists() {
         let _ = std::fs::remove_file(&sock_path);
     }

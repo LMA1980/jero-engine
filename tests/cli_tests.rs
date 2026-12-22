@@ -11,6 +11,18 @@ use std::time::{Duration, Instant};
 
 const BIN_PATH: &str = env!("CARGO_BIN_EXE_jero-engine");
 const LEGACY_ALIAS_BIN_PATH: &str = env!("CARGO_BIN_EXE_jero-worker");
+static SOCK_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn short_socket_path(name: &str) -> std::path::PathBuf {
+    let candidate = std::env::temp_dir().join(name);
+    if candidate.as_os_str().len() < 100 {
+        candidate
+    } else {
+        let pid = std::process::id();
+        let seq = SOCK_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::path::PathBuf::from(format!("/tmp/je_{pid}_{seq}.sock"))
+    }
+}
 
 #[test]
 fn test_cli_help_and_version_exit_0() {
@@ -246,7 +258,7 @@ fn test_signal_termination_sigint_and_sigterm_exit_0() {
         } else {
             "SIGTERM"
         };
-        let sock_path = std::env::temp_dir().join(format!("k3_worker_sig_{sig_name}.sock"));
+        let sock_path = short_socket_path(&format!("k3_worker_sig_{sig_name}.sock"));
         if sock_path.exists() {
             let _ = std::fs::remove_file(&sock_path);
         }
