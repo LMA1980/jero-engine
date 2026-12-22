@@ -126,8 +126,9 @@ pub use audio_gen::{
 pub use avatar::{Audio2BlendshapeRecipe, MdmMotionRecipe, NpcState, NpcStateController};
 pub use cad::{
     CadAssemblyKind, CadRevisionBundle, CadRevisionDiffEngine, DeepCadStepRecipe,
-    MIN_OPENSCAD_MAJOR, OpenScadCliGate, OpenScadManifoldRecipe, OpenScadSandboxPolicy,
-    OpenScadSpecConfig, PrintabilityDfmVerifier, build_box_triangles, encode_binary_stl,
+    MIN_OPENSCAD_MAJOR, OpenScadCliGate, OpenScadManifoldRecipe, OpenScadRenderArtifacts,
+    OpenScadSandboxPolicy, OpenScadSpecConfig, ParsedCadPrompt, PrintabilityDfmVerifier,
+    build_box_triangles, encode_binary_stl, index_triangle_soup, parse_stl_triangles,
 };
 #[cfg(feature = "jero-arch-3d")]
 pub use geom3d::{

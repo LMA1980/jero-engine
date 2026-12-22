@@ -127,6 +127,8 @@ pub struct DiagConfig {
     pub dump_media_parity: Option<String>,
     /// Media pipeline selector for `--dump-media-parity` (`audio`, `music`, `image`, `svg`, `video`, `glb`).
     pub media_kind: Option<String>,
+    /// Optional directory to export synthesized media artifact bytes (`--export-media-dir <dir>`).
+    pub export_media_dir: Option<String>,
     /// Optional fixed PRNG seed for deterministic media parity runs (`--seed <u64>`).
     pub seed: Option<u64>,
     /// Skip family chat-template framing and tokenize the raw prompt verbatim (`--raw-prompt`).
@@ -422,6 +424,17 @@ impl DiagConfig {
                     })?;
                     config.media_kind = Some(kind);
                 }
+                "--export-media-dir" => {
+                    let dir = args.next().ok_or_else(|| {
+                        "--export-media-dir requires an output directory path".to_owned()
+                    })?;
+                    if dir.trim().is_empty() {
+                        return Err(
+                            "--export-media-dir requires a non-empty directory path".to_owned()
+                        );
+                    }
+                    config.export_media_dir = Some(dir);
+                }
                 "--seed" => {
                     let val = args
                         .next()
@@ -696,6 +709,7 @@ fn print_usage() {
                --dump-parity <path> Export top-k prefill logits & greedy token parity JSON\n  \
                --dump-media-parity <path> Export deterministic SHA-256/SNR/PSNR media parity JSON\n  \
                --media-kind <k>   Media kind for --dump-media-parity ('audio', 'music', 'image', 'svg', 'video', 'glb')\n  \
+               --export-media-dir <dir> Export synthesized media artifact files (.wav/.png/.svg/.glb) to directory\n  \
                --seed <u64>       Fixed deterministic PRNG seed for media parity runs\n  \
                --eval-suite       Run built-in 5-pillar open-source evaluation benchmark suite\n  \
                --eval-dataset <path> Override 5-pillar suite dataset with custom JSON\n  \
@@ -1975,6 +1989,7 @@ mod tests {
             dump_parity: None,
             dump_media_parity: None,
             media_kind: None,
+            export_media_dir: None,
             seed: None,
             raw_prompt: false,
             ignore_eos: false,
@@ -2033,6 +2048,7 @@ mod tests {
             dump_parity: None,
             dump_media_parity: None,
             media_kind: None,
+            export_media_dir: None,
             seed: None,
             raw_prompt: false,
             ignore_eos: false,
