@@ -110,7 +110,7 @@ fn build_complete_qwen2_1536_gguf(
             } else {
                 0.0_f32
             };
-            for slot in bytes[cursor..cursor + byte_len].chunks_exact_mut(4) {
+            for slot in bytes[cursor..cursor + byte_len].as_chunks_mut::<4>().0 {
                 slot.copy_from_slice(&fill.to_le_bytes());
             }
         }

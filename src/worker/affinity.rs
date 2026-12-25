@@ -188,12 +188,30 @@ pub fn verify_cluster_capabilities_full(
     sim: Option<&str>,
 ) -> Result<(), WorkerError> {
     let cluster_lower = cluster.to_ascii_lowercase();
+    if cluster_lower == "auto" {
+        if crate::apple_silicon::AppleSiliconProfile::detect_host().is_some() {
+            return Ok(());
+        }
+        return verify_cluster_capabilities_full("x100", affinity_spec, threads, sim);
+    }
+    if let Some(preset) = crate::apple_silicon::AppleClusterPreset::parse(&cluster_lower) {
+        let profile =
+            crate::apple_silicon::AppleSiliconProfile::detect_host().ok_or_else(|| {
+                WorkerError::CapabilityMismatch(format!(
+                    "cluster preset '{}' requires Apple M5 / M5 Pro / M5 Max silicon",
+                    preset.as_str()
+                ))
+            })?;
+        crate::apple_silicon::resolve_apple_cluster_threads(&profile, preset, threads)
+            .map_err(|e| WorkerError::CapabilityMismatch(e.to_string()))?;
+        return Ok(());
+    }
     let is_x100 = cluster_lower == "x100";
     let is_a100 = cluster_lower == "a100";
 
     if !is_x100 && !is_a100 {
         return Err(WorkerError::InvalidArguments(format!(
-            "unknown cluster '{cluster}'; expected 'x100' or 'a100'"
+            "unknown cluster '{cluster}'; expected 'auto', 'x100', 'a100', 'm5', 'm5-all', 'm5-super', 'm5-perf', or 'm5-eff'"
         )));
     }
 
@@ -218,12 +236,12 @@ pub fn verify_cluster_capabilities_full(
                 )));
             }
         }
-        if let Some(t) = threads {
-            if t > A100_DEFAULT_MAX_COMPUTE_THREADS {
-                return Err(WorkerError::CapabilityMismatch(format!(
-                    "worker placement on 'a100' requests {t} threads, exceeding A100 max compute limit {A100_DEFAULT_MAX_COMPUTE_THREADS}"
-                )));
-            }
+        if let Some(t) = threads
+            && t > A100_DEFAULT_MAX_COMPUTE_THREADS
+        {
+            return Err(WorkerError::CapabilityMismatch(format!(
+                "worker placement on 'a100' requests {t} threads, exceeding A100 max compute limit {A100_DEFAULT_MAX_COMPUTE_THREADS}"
+            )));
         }
     } else {
         if let Some((_core, mask)) = parsed_aff {
@@ -247,24 +265,23 @@ pub fn verify_cluster_capabilities_full(
                 )));
             }
         }
-        if let Some(t) = threads {
-            if t > X100_DEFAULT_MAX_COMPUTE_THREADS {
-                return Err(WorkerError::CapabilityMismatch(format!(
-                    "worker placement on 'x100' requests {t} threads, exceeding X100 compute cap of {X100_DEFAULT_MAX_COMPUTE_THREADS} threads"
-                )));
-            }
+        if let Some(t) = threads
+            && t > X100_DEFAULT_MAX_COMPUTE_THREADS
+        {
+            return Err(WorkerError::CapabilityMismatch(format!(
+                "worker placement on 'x100' requests {t} threads, exceeding X100 compute cap of {X100_DEFAULT_MAX_COMPUTE_THREADS} threads"
+            )));
         }
     }
 
-    if let Some((_core, mask)) = parsed_aff {
-        if let Some(t) = threads {
-            if t > mask.count_ones() as usize {
-                return Err(WorkerError::CapabilityMismatch(format!(
-                    "requested threads {t} exceeds {0} available cores in affinity mask 0x{mask:04X}",
-                    mask.count_ones()
-                )));
-            }
-        }
+    if let Some((_core, mask)) = parsed_aff
+        && let Some(t) = threads
+        && t > mask.count_ones() as usize
+    {
+        return Err(WorkerError::CapabilityMismatch(format!(
+            "requested threads {t} exceeds {0} available cores in affinity mask 0x{mask:04X}",
+            mask.count_ones()
+        )));
     }
 
     if !is_a100 {

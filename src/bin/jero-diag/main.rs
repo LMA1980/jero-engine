@@ -180,12 +180,23 @@ impl DiagConfig {
                     );
                 }
                 "--cluster" => {
-                    let cluster = args
-                        .next()
-                        .ok_or_else(|| "--cluster requires 'both', 'x100' or 'a100'".to_owned())?;
-                    if cluster != "x100" && cluster != "a100" && cluster != "both" {
+                    let cluster = args.next().ok_or_else(|| {
+                        "--cluster requires 'auto', 'both', 'x100', 'a100', 'm5', 'm5-all', 'm5-super', 'm5-perf', or 'm5-eff'".to_owned()
+                    })?;
+                    if !matches!(
+                        cluster.as_str(),
+                        "auto"
+                            | "x100"
+                            | "a100"
+                            | "both"
+                            | "m5"
+                            | "m5-all"
+                            | "m5-super"
+                            | "m5-perf"
+                            | "m5-eff"
+                    ) {
                         return Err(format!(
-                            "invalid cluster '{cluster}': expected 'both', 'x100' or 'a100'"
+                            "invalid cluster '{cluster}': expected 'auto', 'both', 'x100', 'a100', 'm5', 'm5-all', 'm5-super', 'm5-perf', or 'm5-eff'"
                         ));
                     }
                     config.cluster = Some(cluster);

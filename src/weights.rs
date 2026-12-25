@@ -227,7 +227,7 @@ pub(crate) fn is_repackable_tensor_spec(name: &str, shape: &[usize], quant: Quan
         return false;
     }
     let blk = quant.block_elements().max(1);
-    shape[0] % blk == 0 || shape[1] % blk == 0
+    shape[0].is_multiple_of(blk) || shape[1].is_multiple_of(blk)
 }
 
 #[cfg(feature = "jero-kernels-rvv")]
@@ -1966,7 +1966,7 @@ fn repack_nibble_scale_f16_parallel(
 ) -> Result<RepackedTensorEntry, K3Error> {
     const TILE_N: usize = 8;
     const GROUP_ELEMS: usize = 32;
-    if rows == 0 || cols == 0 || cols % view.quant().block_elements() != 0 {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(view.quant().block_elements()) {
         return PackedNibbleMatrix::from_tensor(view, rows, cols).map(RepackedTensorEntry::Nibble);
     }
     let n_tiles = rows.div_ceil(TILE_N);
@@ -2006,7 +2006,7 @@ fn repack_nibble_q4_k_m_parallel(
     const TILE_N: usize = 8;
     const GROUP_ELEMS: usize = 32;
     const Q4_K_ELEMS: usize = 256;
-    if rows == 0 || cols == 0 || cols % Q4_K_ELEMS != 0 {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(Q4_K_ELEMS) {
         return PackedNibbleMatrix::from_tensor(view, rows, cols).map(RepackedTensorEntry::Nibble);
     }
     let n_tiles = rows.div_ceil(TILE_N);
@@ -2109,7 +2109,7 @@ impl ModelWeights for LockedModelWeights {
                 let _ = self.reclaim_streaming_tail_pages();
             } else {
                 let sweep = self.sweep_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                if sweep % SPARSE_MOE_RECLAIM_INTERVAL_SWEEPS == 0 {
+                if sweep.is_multiple_of(SPARSE_MOE_RECLAIM_INTERVAL_SWEEPS) {
                     let _ = self.reclaim_streaming_tail_pages();
                 }
             }

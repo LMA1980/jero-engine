@@ -91,11 +91,11 @@ fn test_challenge_exit_0_variants() {
     // Connect and immediately close socket to trigger EOF
     let mut stream_opt = None;
     for _ in 0..50 {
-        if sock_path.exists() {
-            if let Ok(s) = UnixStream::connect(&sock_path) {
-                stream_opt = Some(s);
-                break;
-            }
+        if sock_path.exists()
+            && let Ok(s) = UnixStream::connect(&sock_path)
+        {
+            stream_opt = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -130,11 +130,11 @@ fn test_challenge_exit_0_variants() {
 
     let mut stream_sigint = None;
     for _ in 0..50 {
-        if sock_path_sigint.exists() {
-            if let Ok(s) = UnixStream::connect(&sock_path_sigint) {
-                stream_sigint = Some(s);
-                break;
-            }
+        if sock_path_sigint.exists()
+            && let Ok(s) = UnixStream::connect(&sock_path_sigint)
+        {
+            stream_sigint = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -173,11 +173,11 @@ fn test_challenge_exit_0_variants() {
 
     let mut stream_sigterm = None;
     for _ in 0..50 {
-        if sock_path_sigterm.exists() {
-            if let Ok(s) = UnixStream::connect(&sock_path_sigterm) {
-                stream_sigterm = Some(s);
-                break;
-            }
+        if sock_path_sigterm.exists()
+            && let Ok(s) = UnixStream::connect(&sock_path_sigterm)
+        {
+            stream_sigterm = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -589,11 +589,11 @@ fn test_challenge_exit_13_protocol_error() {
 
     let mut stream_opt = None;
     for _ in 0..50 {
-        if sock_path.exists() {
-            if let Ok(s) = UnixStream::connect(&sock_path) {
-                stream_opt = Some(s);
-                break;
-            }
+        if sock_path.exists()
+            && let Ok(s) = UnixStream::connect(&sock_path)
+        {
+            stream_opt = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -631,11 +631,11 @@ fn test_challenge_exit_13_protocol_error() {
 
     let mut stream_opt2 = None;
     for _ in 0..50 {
-        if sock_path2.exists() {
-            if let Ok(s) = UnixStream::connect(&sock_path2) {
-                stream_opt2 = Some(s);
-                break;
-            }
+        if sock_path2.exists()
+            && let Ok(s) = UnixStream::connect(&sock_path2)
+        {
+            stream_opt2 = Some(s);
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }
@@ -718,15 +718,17 @@ fn test_challenge_concurrent_workers_shared_lock() {
     let mut s1_opt = None;
     let mut s2_opt = None;
     for _ in 0..50 {
-        if s1_opt.is_none() && sock1.exists() {
-            if let Ok(s) = UnixStream::connect(&sock1) {
-                s1_opt = Some(s);
-            }
+        if s1_opt.is_none()
+            && sock1.exists()
+            && let Ok(s) = UnixStream::connect(&sock1)
+        {
+            s1_opt = Some(s);
         }
-        if s2_opt.is_none() && sock2.exists() {
-            if let Ok(s) = UnixStream::connect(&sock2) {
-                s2_opt = Some(s);
-            }
+        if s2_opt.is_none()
+            && sock2.exists()
+            && let Ok(s) = UnixStream::connect(&sock2)
+        {
+            s2_opt = Some(s);
         }
         if s1_opt.is_some() && s2_opt.is_some() {
             break;

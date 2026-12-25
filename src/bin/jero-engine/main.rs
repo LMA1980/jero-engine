@@ -105,7 +105,11 @@ fn push_parent_dirs(target: &mut Vec<PathBuf>, raw: &Path) {
     }
 }
 
-fn build_daemon_sandbox_spec(config: &WorkerConfig) -> DaemonSandboxSpec {
+fn build_daemon_sandbox_spec(
+    config: &WorkerConfig,
+    bind_tcp_ports: Vec<u16>,
+    connect_tcp_ports: Vec<u16>,
+) -> DaemonSandboxSpec {
     let mut read_paths = vec![
         PathBuf::from("/proc"),
         PathBuf::from("/sys/devices/system/cpu"),
@@ -119,6 +123,13 @@ fn build_daemon_sandbox_spec(config: &WorkerConfig) -> DaemonSandboxSpec {
     if !config.model_path.as_os_str().is_empty() {
         push_parent_dirs(&mut read_paths, &config.model_path);
         push_normalized_and_canonical(&mut read_paths, &config.model_path);
+    }
+    for tls_path in [&config.tls_ca, &config.tls_cert, &config.tls_key]
+        .into_iter()
+        .flatten()
+    {
+        push_parent_dirs(&mut read_paths, tls_path);
+        push_normalized_and_canonical(&mut read_paths, tls_path);
     }
     if let Ok(store_root) = env::var("JERO_STORE_ROOT")
         && !store_root.trim().is_empty()
@@ -154,8 +165,8 @@ fn build_daemon_sandbox_spec(config: &WorkerConfig) -> DaemonSandboxSpec {
         read_paths,
         write_paths,
         exec_paths: Vec::new(),
-        bind_tcp_ports: Vec::new(),
-        connect_tcp_ports: Vec::new(),
+        bind_tcp_ports,
+        connect_tcp_ports,
         scope_abstract_unix: false,
         scope_signal: false,
     }
@@ -260,6 +271,12 @@ async fn main() -> ExitCode {
         return ExitCode::from(e.exit_code() as u8);
     }
 
+    // 1b. Non-UDS modes (--standalone, --rpc-listen, --distributed): bind TCP listeners BEFORE
+    // apply_engine_self_sandbox so ephemeral `:0` ports enter Landlock V4+ `bind_tcp_ports`.
+    if config.standalone || config.rpc_listen.is_some() || config.distributed {
+        return run_non_uds_mode(config).await;
+    }
+
     // 2. Open and lock (or zero-copy demand-page in auto/mmap modes) model weights read-only
     let weights = match LockedWeights::open_with_residency(
         &config.model_path,
@@ -314,7 +331,7 @@ async fn main() -> ExitCode {
     }
 
     // 3b. Apply startup Landlock self-sandbox & bounded RLIMIT_MEMLOCK after weight lock and core pinning
-    let sandbox_spec = build_daemon_sandbox_spec(&config);
+    let sandbox_spec = build_daemon_sandbox_spec(&config, Vec::new(), Vec::new());
     match apply_engine_self_sandbox(&sandbox_spec, weights.is_locked()) {
         Ok(report) => {
             if config.verbose {
@@ -463,6 +480,207 @@ async fn main() -> ExitCode {
                     ExitCode::from(EXIT_PROTOCOL_ERROR as u8)
                 }
             }
+        }
+    }
+}
+
+async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
+    use jero_engine::apple_silicon::AppleSiliconProfile;
+    use jero_engine::distributed::tls::{
+        TlsClientSettings, TlsServerSettings, split_host_port, validate_loopback_insecure,
+    };
+    use jero_engine::distributed::{
+        DistributedConfig, RpcServerConfig, run_distributed, run_rpc_server,
+    };
+    use jero_engine::memory::{MemoryResidencyMode, SystemMemoryInspector};
+    use jero_engine::standalone::{StandaloneConfig, run_standalone};
+    use jero_engine::{LockedModelWeights, WorkerPool, resolve_affinity};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+
+    let mut bind_ports = Vec::new();
+    let mut connect_ports = Vec::new();
+
+    let rpc_listener = if let Some(ref bind_addr) = config.rpc_listen {
+        if config.insecure_loopback
+            && let Err(e) = validate_loopback_insecure(bind_addr, "bind")
+        {
+            eprintln!("[jero-engine error] {e}");
+            return ExitCode::from(EXIT_INVALID_ARGS as u8);
+        }
+        let listener = match TcpListener::bind(bind_addr) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[jero-engine error] failed to bind --rpc-listen '{bind_addr}': {e}");
+                return ExitCode::from(EXIT_PROTOCOL_ERROR as u8);
+            }
+        };
+        if let Ok(addr) = listener.local_addr() {
+            bind_ports.push(addr.port());
+        }
+        Some(listener)
+    } else {
+        None
+    };
+
+    let openai_listener = if let Some(ref bind_addr) = config.serve_openai {
+        let listener = match TcpListener::bind(bind_addr) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("[jero-engine error] failed to bind --serve-openai '{bind_addr}': {e}");
+                return ExitCode::from(EXIT_PROTOCOL_ERROR as u8);
+            }
+        };
+        if let Ok(addr) = listener.local_addr() {
+            bind_ports.push(addr.port());
+        }
+        Some(listener)
+    } else {
+        None
+    };
+
+    for peer in &config.peers {
+        if config.insecure_loopback
+            && let Err(e) = validate_loopback_insecure(peer, "peer")
+        {
+            eprintln!("[jero-engine error] {e}");
+            return ExitCode::from(EXIT_INVALID_ARGS as u8);
+        }
+        if let Ok((_, port)) = split_host_port(peer) {
+            connect_ports.push(port);
+        }
+    }
+
+    let n_ctx = config.n_ctx.unwrap_or(512);
+    let max_tokens = config.max_tokens.unwrap_or(64);
+    let no_mlock = config.effective_memory_mode() != MemoryResidencyMode::StrictMlock;
+    let inspector = SystemMemoryInspector::new();
+    let (weights, recipe, _fp) = match LockedModelWeights::open_with_options(
+        &config.model_path,
+        n_ctx,
+        &inspector,
+        no_mlock,
+    ) {
+        Ok(tuple) => tuple,
+        Err(e) => {
+            eprintln!("[jero-engine error] failed to load model: {e}");
+            return ExitCode::from(12);
+        }
+    };
+
+    let affinity = match resolve_affinity(Some(&config.cluster), None, config.threads) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("[jero-engine error] cluster resolution failed: {e}");
+            return ExitCode::from(10);
+        }
+    };
+    let pool = match WorkerPool::new(affinity) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("[jero-engine error] failed to start worker pool: {e}");
+            return ExitCode::from(10);
+        }
+    };
+
+    let sandbox_spec = build_daemon_sandbox_spec(&config, bind_ports, connect_ports);
+    if let Err(e) = apply_engine_self_sandbox(&sandbox_spec, false) {
+        eprintln!("[jero-engine error] failed to apply startup self-sandbox: {e}");
+        return ExitCode::from(EXIT_PROTOCOL_ERROR as u8);
+    }
+
+    let hardware_summary = AppleSiliconProfile::detect_host().map_or_else(
+        || format!("{} ({})", env::consts::ARCH, env::consts::OS),
+        |p| p.summary(),
+    );
+    let weights_arc = Arc::new(weights);
+    let recipe_arc: Arc<dyn jero_core::ArchRecipe> = Arc::from(recipe);
+    let stdout = std::io::stdout();
+
+    let res = if let Some(listener) = rpc_listener {
+        let tls = match (&config.tls_ca, &config.tls_cert, &config.tls_key) {
+            (Some(ca), Some(cert), Some(key)) => Some(TlsServerSettings {
+                ca_path: ca.clone(),
+                cert_path: cert.clone(),
+                key_path: key.clone(),
+            }),
+            _ => None,
+        };
+        let srv_cfg = RpcServerConfig {
+            bind_addr: config.rpc_listen.clone().unwrap_or_default(),
+            layer_range: config.layer_range,
+            n_ctx,
+            node_id: format!("jero-engine-{}", env::consts::ARCH),
+            hardware_summary,
+            tls,
+            insecure_loopback: config.insecure_loopback,
+            max_connections: config.max_requests,
+        };
+        run_rpc_server(srv_cfg, listener, weights_arc, recipe_arc, pool, stdout).await
+    } else if config.distributed {
+        let tls = match (&config.tls_ca, &config.tls_cert, &config.tls_key) {
+            (Some(ca), Some(cert), Some(key)) => Some(TlsClientSettings {
+                ca_path: ca.clone(),
+                cert_path: cert.clone(),
+                key_path: key.clone(),
+                server_name: config.tls_server_name.clone(),
+            }),
+            _ => None,
+        };
+        let dist_cfg = DistributedConfig {
+            peers: config.peers,
+            local_layers: config.local_layers,
+            layer_split: config.layer_split,
+            remote_full: config.remote_full,
+            prompt: config.prompt,
+            max_tokens,
+            n_ctx,
+            raw_prompt: config.raw_prompt,
+            ignore_eos: config.ignore_eos,
+            json: config.json,
+            max_requests: config.max_requests,
+            tls,
+            insecure_loopback: config.insecure_loopback,
+            hardware_summary,
+            cluster_label: config.cluster,
+        };
+        run_distributed(
+            &dist_cfg,
+            weights_arc,
+            recipe_arc,
+            &pool,
+            openai_listener,
+            stdout,
+        )
+        .await
+    } else {
+        let sa_cfg = StandaloneConfig {
+            model_path: config.model_path.display().to_string(),
+            prompt: config.prompt,
+            max_tokens,
+            n_ctx,
+            raw_prompt: config.raw_prompt,
+            ignore_eos: config.ignore_eos,
+            json: config.json,
+            max_requests: config.max_requests,
+            hardware_summary,
+            cluster_label: config.cluster,
+        };
+        run_standalone(
+            &sa_cfg,
+            weights_arc.as_ref(),
+            recipe_arc.as_ref(),
+            &pool,
+            openai_listener,
+            stdout,
+        )
+    };
+
+    match res {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[jero-engine error] {e}");
+            ExitCode::from(10)
         }
     }
 }
