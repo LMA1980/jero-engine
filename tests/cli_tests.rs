@@ -280,11 +280,11 @@ fn test_signal_termination_sigint_and_sigterm_exit_0() {
         let mut connected = None;
         let connect_deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < connect_deadline {
-            if sock_path.exists() {
-                if let Ok(stream) = UnixStream::connect(&sock_path) {
-                    connected = Some(stream);
-                    break;
-                }
+            if sock_path.exists()
+                && let Ok(stream) = UnixStream::connect(&sock_path)
+            {
+                connected = Some(stream);
+                break;
             }
             thread::sleep(Duration::from_millis(20));
         }

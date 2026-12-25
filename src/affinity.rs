@@ -103,14 +103,12 @@ pub(crate) fn current_execution_cpu_mask() -> u64 {
     }
     #[cfg(all(not(miri), target_os = "linux"))]
     {
-        if std::env::var_os("K3_CPU_ONLINE_MASK").is_some()
-            || std::env::var_os("K3_SIMULATE_A100").is_some()
+        if (std::env::var_os("K3_CPU_ONLINE_MASK").is_some()
+            || std::env::var_os("K3_SIMULATE_A100").is_some())
+            && let Some(core) = get_current_thread_core()
+            && core < 64
         {
-            if let Some(core) = get_current_thread_core() {
-                if core < 64 {
-                    return 1_u64 << core;
-                }
-            }
+            return 1_u64 << core;
         }
         // SAFETY: `sched_getcpu` has no preconditions.
         let cpu = unsafe { libc::sched_getcpu() };
@@ -121,10 +119,10 @@ pub(crate) fn current_execution_cpu_mask() -> u64 {
     }
     #[cfg(all(not(miri), not(target_os = "linux")))]
     {
-        if let Some(core) = get_current_thread_core() {
-            if core < 64 {
-                return 1_u64 << core;
-            }
+        if let Some(core) = get_current_thread_core()
+            && core < 64
+        {
+            return 1_u64 << core;
         }
         0
     }
@@ -777,10 +775,10 @@ impl CpuTopologyInspector for SystemCpuTopology {
             } else {
                 trimmed.parse::<u64>()
             };
-            if let Ok(mask) = parsed {
-                if mask != 0 {
-                    return Ok(mask);
-                }
+            if let Ok(mask) = parsed
+                && mask != 0
+            {
+                return Ok(mask);
             }
         }
 
@@ -976,9 +974,65 @@ pub fn resolve_affinity_with<T: CpuTopologyInspector>(
     requested_threads: Option<usize>,
     topology: &T,
 ) -> Result<ResolvedAffinity, K3Error> {
+    if let Some(name) = cluster {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "auto" {
+            if let Some(profile) = crate::apple_silicon::AppleSiliconProfile::detect_host() {
+                return resolve_apple_affinity(
+                    &profile,
+                    crate::apple_silicon::AppleClusterPreset::M5All,
+                    requested_threads,
+                );
+            }
+            let selection =
+                ClusterSelection::parse(Some("x100"), None, requested_threads.unwrap_or(1))?;
+            return resolve_cluster_affinity_with(
+                selection,
+                explicit_mask,
+                requested_threads,
+                topology,
+            );
+        }
+        if let Some(preset) = crate::apple_silicon::AppleClusterPreset::parse(&lower) {
+            let profile = crate::apple_silicon::AppleSiliconProfile::detect_host().ok_or_else(|| {
+                K3Error::CapabilityMismatch {
+                    architecture: "apple_silicon".to_owned(),
+                    reason: format!(
+                        "cluster preset '{}' requires Apple M5 / M5 Pro / M5 Max silicon (or JERO_SIMULATE_APPLE_SILICON=m5|m5-pro|m5-max)",
+                        preset.as_str()
+                    ),
+                }
+            })?;
+            return resolve_apple_affinity(&profile, preset, requested_threads);
+        }
+    }
     let req_threads = requested_threads.unwrap_or(1);
     let selection = ClusterSelection::parse(cluster, None, req_threads)?;
     resolve_cluster_affinity_with(selection, explicit_mask, requested_threads, topology)
+}
+
+fn resolve_apple_affinity(
+    profile: &crate::apple_silicon::AppleSiliconProfile,
+    preset: crate::apple_silicon::AppleClusterPreset,
+    requested_threads: Option<usize>,
+) -> Result<ResolvedAffinity, K3Error> {
+    let resolved =
+        crate::apple_silicon::resolve_apple_cluster_threads(profile, preset, requested_threads)?;
+    let mask = resolved
+        .assigned_cores
+        .iter()
+        .filter(|&&c| c < 64)
+        .fold(0_u64, |acc, &c| acc | (1_u64 << c));
+    Ok(ResolvedAffinity {
+        cluster: None,
+        selection: None,
+        vlen_domain: VlenDomain::Heterogeneous,
+        effective_mask: mask,
+        threads: resolved.threads,
+        assigned_cores: resolved.assigned_cores,
+        x100_cores: Vec::new(),
+        a100_cores: Vec::new(),
+    })
 }
 
 /// Resolves and validates requested `--cluster`, `--split`, `--cores`, and `--threads` against the
@@ -993,6 +1047,14 @@ pub fn resolve_affinity_split(
     explicit_mask: Option<u64>,
     requested_threads: Option<usize>,
 ) -> Result<ResolvedAffinity, K3Error> {
+    if split.is_none()
+        && let Some(name) = cluster
+    {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower == "auto" || crate::apple_silicon::AppleClusterPreset::parse(&lower).is_some() {
+            return resolve_affinity(Some(&lower), explicit_mask, requested_threads);
+        }
+    }
     resolve_affinity_split_with(
         cluster,
         split,
@@ -1612,6 +1674,14 @@ fn dedicated_worker_entry(
     tx: &mpsc::Sender<Result<WorkerAffinityStatus, K3Error>>,
 ) {
     set_current_thread_core(assigned_core);
+    #[cfg(target_os = "macos")]
+    {
+        let tag = u32::try_from(1 + (worker_index / 5)).unwrap_or(1);
+        crate::apple_silicon::apply_apple_worker_thread_policy(
+            crate::apple_silicon::AppleQosClass::UserInteractive,
+            tag,
+        );
+    }
     // SAFETY: `raw_pin_thread` uses only fixed-frame integer syscalls to pin the worker.
     let pin_res = unsafe { raw_pin_thread(assigned_core) };
     let pin_result = verify_pinned_thread(
@@ -3435,42 +3505,42 @@ where
 
 fn dispatch_dedicated_scoped(shared: &Arc<DedicatedShared>, task: RawWorkerTask) {
     let shared_ptr = Arc::as_ptr(shared);
-    if let Some(ctx) = CURRENT_DEDICATED_WORKER.with(Cell::get) {
-        if std::ptr::eq(ctx.shared_ptr, shared_ptr) {
-            if ctx.worker_index == 0 && !ctx.in_nested {
-                if shared.num_workers <= 1 {
-                    let _nested = TlsDedicatedWorkerGuard::enter(shared_ptr, 0, true);
-                    // SAFETY: Caller closure stays alive on current frame for inline call.
-                    unsafe { (task.invoke)(task.data, 0, 1) };
-                    return;
-                }
+    if let Some(ctx) = CURRENT_DEDICATED_WORKER.with(Cell::get)
+        && std::ptr::eq(ctx.shared_ptr, shared_ptr)
+    {
+        if ctx.worker_index == 0 && !ctx.in_nested {
+            if shared.num_workers <= 1 {
                 let _nested = TlsDedicatedWorkerGuard::enter(shared_ptr, 0, true);
-                {
-                    let mut guard = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.parallel_task = Some(ParallelDispatch {
-                        task,
-                        workers_only: true,
-                    });
-                    guard.parallel_gen = guard.parallel_gen.wrapping_add(1);
-                    shared
-                        .worker0_seen_parallel_gen
-                        .store(guard.parallel_gen, Ordering::Relaxed);
-                    shared.workers_rest_cvar.notify_all();
-                }
-                // SAFETY: Borrowed task stays valid until `wait_nested_worker` completes.
-                unsafe { (task.invoke)(task.data, 0, shared.num_workers) };
-                let mut sense = shared.worker0_workers_sense.load(Ordering::Relaxed);
-                shared.wait_nested_worker(0, &mut sense);
-                shared.worker0_workers_sense.store(sense, Ordering::Relaxed);
-                shared.clear_parallel_task();
-            } else {
-                for w_idx in 0..shared.num_workers {
-                    // SAFETY: Recursive fallback runs sequentially inside current frame.
-                    unsafe { (task.invoke)(task.data, w_idx, shared.num_workers) };
-                }
+                // SAFETY: Caller closure stays alive on current frame for inline call.
+                unsafe { (task.invoke)(task.data, 0, 1) };
+                return;
             }
-            return;
+            let _nested = TlsDedicatedWorkerGuard::enter(shared_ptr, 0, true);
+            {
+                let mut guard = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.parallel_task = Some(ParallelDispatch {
+                    task,
+                    workers_only: true,
+                });
+                guard.parallel_gen = guard.parallel_gen.wrapping_add(1);
+                shared
+                    .worker0_seen_parallel_gen
+                    .store(guard.parallel_gen, Ordering::Relaxed);
+                shared.workers_rest_cvar.notify_all();
+            }
+            // SAFETY: Borrowed task stays valid until `wait_nested_worker` completes.
+            unsafe { (task.invoke)(task.data, 0, shared.num_workers) };
+            let mut sense = shared.worker0_workers_sense.load(Ordering::Relaxed);
+            shared.wait_nested_worker(0, &mut sense);
+            shared.worker0_workers_sense.store(sense, Ordering::Relaxed);
+            shared.clear_parallel_task();
+        } else {
+            for w_idx in 0..shared.num_workers {
+                // SAFETY: Recursive fallback runs sequentially inside current frame.
+                unsafe { (task.invoke)(task.data, w_idx, shared.num_workers) };
+            }
         }
+        return;
     }
 
     let _waiter = start_dedicated_scoped_async(shared, task);

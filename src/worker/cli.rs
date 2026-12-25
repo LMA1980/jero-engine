@@ -3,12 +3,21 @@
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 
+use crate::distributed::pipeline::LayerRange;
 use crate::memory::MemoryResidencyMode;
 
 use super::error::WorkerError;
 
+fn is_supported_cluster(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "auto" | "x100" | "a100" | "m5" | "m5-all" | "m5-super" | "m5-perf" | "m5-eff"
+    )
+}
+
 /// Configuration parsed from command-line arguments and daemon environment variables.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkerConfig {
     /// Path to Unix Domain Socket for manager communication.
     pub socket_path: Option<PathBuf>,
@@ -18,7 +27,7 @@ pub struct WorkerConfig {
     pub model_path: PathBuf,
     /// Optional logical model identifier supplied by supervisor (`--model-id`).
     pub model_id: Option<String>,
-    /// Compute cluster target (`x100` or `a100`).
+    /// Compute cluster target (`auto`, `x100`, `a100`, `m5`, `m5-all`, `m5-super`, `m5-perf`, `m5-eff`).
     pub cluster: String,
     /// Number of worker threads for parallel compute execution.
     pub threads: Option<usize>,
@@ -34,6 +43,48 @@ pub struct WorkerConfig {
     pub memory_mode: MemoryResidencyMode,
     /// Skip 28 GiB file-size cap, pre-flight memlock refusal, and `mlock()` calls (`--no-mlock` / `--mmap`).
     pub no_mlock: bool,
+    /// Run in standalone in-process mode without control-plane daemon IPC (`--standalone`).
+    pub standalone: bool,
+    /// Single-prompt text input (`--prompt`).
+    pub prompt: Option<String>,
+    /// Maximum tokens to generate (`--max-tokens`).
+    pub max_tokens: Option<usize>,
+    /// Context window capacity in tokens (`--n-ctx`).
+    pub n_ctx: Option<usize>,
+    /// Bypass chat template formatting (`--raw-prompt`).
+    pub raw_prompt: bool,
+    /// Suppress early EOS stopping (`--ignore-eos`).
+    pub ignore_eos: bool,
+    /// Emit structured JSON output (`--json`).
+    pub json: bool,
+    /// Optional OpenAI-compatible HTTP bind address (`--serve-openai <ip:port>`).
+    pub serve_openai: Option<String>,
+    /// Optional request cap for `--serve-openai` (`--max-requests`).
+    pub max_requests: Option<usize>,
+    /// Optional RPC stage server bind address (`--rpc-listen <ip:port>`).
+    pub rpc_listen: Option<String>,
+    /// Optional layer range hosted by `--rpc-listen` (`--layer-range <s..e>`).
+    pub layer_range: Option<LayerRange>,
+    /// Run in distributed coordinator mode (`--distributed`).
+    pub distributed: bool,
+    /// Remote peer `host:port` endpoints (`--peer`, repeatable).
+    pub peers: Vec<String>,
+    /// Optional split index `K` (`0..K` local + `K..N` remote, `--layer-split`).
+    pub layer_split: Option<usize>,
+    /// Explicit local layer shard range (`--local-layers <s..e>`).
+    pub local_layers: Option<LayerRange>,
+    /// Dispatch full `0..N` forward pass to `--peer` (`--remote-full`).
+    pub remote_full: bool,
+    /// CA certificate PEM path (`--tls-ca`).
+    pub tls_ca: Option<PathBuf>,
+    /// Leaf certificate PEM path (`--tls-cert`).
+    pub tls_cert: Option<PathBuf>,
+    /// Leaf private key PEM path (`--tls-key`).
+    pub tls_key: Option<PathBuf>,
+    /// Explicit TLS SNI / SAN override (`--tls-server-name`).
+    pub tls_server_name: Option<String>,
+    /// Permit plaintext RPC strictly on loopback addresses (`--insecure-loopback`).
+    pub insecure_loopback: bool,
 }
 
 impl Default for WorkerConfig {
@@ -51,6 +102,27 @@ impl Default for WorkerConfig {
             listen: false,
             memory_mode: MemoryResidencyMode::StrictMlock,
             no_mlock: false,
+            standalone: false,
+            prompt: None,
+            max_tokens: None,
+            n_ctx: None,
+            raw_prompt: false,
+            ignore_eos: false,
+            json: false,
+            serve_openai: None,
+            max_requests: None,
+            rpc_listen: None,
+            layer_range: None,
+            distributed: false,
+            peers: Vec::new(),
+            layer_split: None,
+            local_layers: None,
+            remote_full: false,
+            tls_ca: None,
+            tls_cert: None,
+            tls_key: None,
+            tls_server_name: None,
+            insecure_loopback: false,
         }
     }
 }
@@ -116,6 +188,7 @@ impl WorkerConfig {
     {
         let mut config = Self::default();
         let mut explicit_memory_mode = false;
+        let mut explicit_cluster = false;
         let mut env_memory_mode_set = false;
 
         // 1. Apply daemon environment defaults before CLI args so flags always override env.
@@ -140,12 +213,13 @@ impl WorkerConfig {
         }
         if let Some(cluster) = non_empty_env(&env_lookup, "JERO_ENGINE_CLUSTER") {
             let cluster_lower = cluster.to_ascii_lowercase();
-            if cluster_lower != "x100" && cluster_lower != "a100" {
+            if !is_supported_cluster(&cluster_lower) {
                 return Err(WorkerError::InvalidArguments(format!(
-                    "unsupported JERO_ENGINE_CLUSTER '{cluster}'; must be 'x100' or 'a100'"
+                    "unsupported JERO_ENGINE_CLUSTER '{cluster}'; must be 'auto', 'x100', 'a100', 'm5', 'm5-all', 'm5-super', 'm5-perf', or 'm5-eff'"
                 )));
             }
             config.cluster = cluster_lower;
+            explicit_cluster = true;
         }
         if let Some(threads_str) = non_empty_env(&env_lookup, "JERO_ENGINE_THREADS") {
             let threads = threads_str.parse::<usize>().map_err(|e| {
@@ -304,16 +378,17 @@ impl WorkerConfig {
                 "--cluster" => {
                     let cluster = args.next().ok_or_else(|| {
                         WorkerError::InvalidArguments(
-                            "--cluster requires a target (x100 or a100)".to_owned(),
+                            "--cluster requires a target (auto, x100, a100, m5, m5-all, m5-super, m5-perf, m5-eff)".to_owned(),
                         )
                     })?;
                     let cluster_lower = cluster.to_ascii_lowercase();
-                    if cluster_lower != "x100" && cluster_lower != "a100" {
+                    if !is_supported_cluster(&cluster_lower) {
                         return Err(WorkerError::InvalidArguments(format!(
-                            "unsupported cluster '{cluster}'; must be 'x100' or 'a100'"
+                            "unsupported cluster '{cluster}'; must be 'auto', 'x100', 'a100', 'm5', 'm5-all', 'm5-super', 'm5-perf', or 'm5-eff'"
                         )));
                     }
                     config.cluster = cluster_lower;
+                    explicit_cluster = true;
                 }
                 "--affinity" => {
                     let aff = args.next().ok_or_else(|| {
@@ -364,12 +439,152 @@ impl WorkerConfig {
                     config.no_mlock = false;
                     explicit_memory_mode = true;
                 }
+                "--standalone" => {
+                    config.standalone = true;
+                }
+                "--prompt" | "-p" => {
+                    config.prompt = Some(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(format!("{arg} requires text"))
+                    })?);
+                }
+                "--max-tokens" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--max-tokens requires a count".to_owned())
+                    })?;
+                    let val = raw.parse::<usize>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!("invalid --max-tokens '{raw}': {e}"))
+                    })?;
+                    config.max_tokens = Some(val);
+                }
+                "--n-ctx" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--n-ctx requires a token count".to_owned())
+                    })?;
+                    let val = raw.parse::<usize>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!("invalid --n-ctx '{raw}': {e}"))
+                    })?;
+                    if val == 0 {
+                        return Err(WorkerError::InvalidArguments(
+                            "--n-ctx must be greater than 0".to_owned(),
+                        ));
+                    }
+                    config.n_ctx = Some(val);
+                }
+                "--raw-prompt" => {
+                    config.raw_prompt = true;
+                }
+                "--ignore-eos" => {
+                    config.ignore_eos = true;
+                }
+                "--json" => {
+                    config.json = true;
+                }
+                "--serve-openai" => {
+                    config.serve_openai = Some(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--serve-openai requires <ip:port>".to_owned(),
+                        )
+                    })?);
+                }
+                "--max-requests" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--max-requests requires a count".to_owned())
+                    })?;
+                    let val = raw.parse::<usize>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!(
+                            "invalid --max-requests '{raw}': {e}"
+                        ))
+                    })?;
+                    config.max_requests = Some(val);
+                }
+                "--rpc-listen" => {
+                    config.rpc_listen = Some(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--rpc-listen requires <ip:port>".to_owned())
+                    })?);
+                }
+                "--layer-range" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--layer-range requires <start..end>".to_owned(),
+                        )
+                    })?;
+                    let range = raw
+                        .parse::<LayerRange>()
+                        .map_err(|e| WorkerError::InvalidArguments(e.to_string()))?;
+                    config.layer_range = Some(range);
+                }
+                "--distributed" => {
+                    config.distributed = true;
+                }
+                "--peer" => {
+                    let addr = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--peer requires <host:port>".to_owned())
+                    })?;
+                    config.peers.push(addr);
+                }
+                "--layer-split" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--layer-split requires K".to_owned())
+                    })?;
+                    let val = raw.parse::<usize>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!("invalid --layer-split '{raw}': {e}"))
+                    })?;
+                    config.layer_split = Some(val);
+                }
+                "--local-layers" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--local-layers requires <start..end>".to_owned(),
+                        )
+                    })?;
+                    let range = raw
+                        .parse::<LayerRange>()
+                        .map_err(|e| WorkerError::InvalidArguments(e.to_string()))?;
+                    config.local_layers = Some(range);
+                }
+                "--remote-full" => {
+                    config.remote_full = true;
+                }
+                "--tls-ca" => {
+                    config.tls_ca = Some(PathBuf::from(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--tls-ca requires a PEM path".to_owned())
+                    })?));
+                }
+                "--tls-cert" => {
+                    config.tls_cert = Some(PathBuf::from(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--tls-cert requires a PEM path".to_owned())
+                    })?));
+                }
+                "--tls-key" => {
+                    config.tls_key = Some(PathBuf::from(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments("--tls-key requires a PEM path".to_owned())
+                    })?));
+                }
+                "--tls-server-name" => {
+                    config.tls_server_name = Some(args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--tls-server-name requires a hostname or IP".to_owned(),
+                        )
+                    })?);
+                }
+                "--insecure-loopback" => {
+                    config.insecure_loopback = true;
+                }
                 unknown => {
                     return Err(WorkerError::InvalidArguments(format!(
                         "unknown option '{unknown}'"
                     )));
                 }
             }
+        }
+
+        let non_uds_mode = config.standalone || config.rpc_listen.is_some() || config.distributed;
+        if non_uds_mode && !explicit_cluster {
+            config.cluster = "auto".to_owned();
+        }
+        if non_uds_mode && !explicit_memory_mode && config.memlock_limit.is_none() {
+            config.memory_mode = MemoryResidencyMode::AutoMmap;
+            config.no_mlock = false;
         }
 
         // Supervised daemon workers spawned with --model-id (and no explicit memlock cap)
@@ -386,9 +601,9 @@ impl WorkerConfig {
             ));
         }
 
-        if config.socket_path.is_none() && config.socket_fd.is_none() {
+        if !non_uds_mode && config.socket_path.is_none() && config.socket_fd.is_none() {
             return Err(WorkerError::InvalidArguments(
-                "either --socket <path> or --socket-fd <fd> is required".to_owned(),
+                "either --socket <path>, --socket-fd <fd>, --standalone, --rpc-listen, or --distributed is required".to_owned(),
             ));
         }
 

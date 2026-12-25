@@ -161,7 +161,7 @@ pub fn validate_glb_v2(glb: &[u8]) -> Result<(), K3Error> {
     }
     let json_len = u32::from_le_bytes([glb[12], glb[13], glb[14], glb[15]]) as usize;
     let json_type = u32::from_le_bytes([glb[16], glb[17], glb[18], glb[19]]);
-    if json_type != GLB_CHUNK_JSON || (json_len % 4) != 0 || 20 + json_len + 8 > glb.len() {
+    if json_type != GLB_CHUNK_JSON || !json_len.is_multiple_of(4) || 20 + json_len + 8 > glb.len() {
         return Err(glb_err("invalid GLB JSON chunk framing"));
     }
     let bin_hdr = 20 + json_len;
@@ -177,7 +177,8 @@ pub fn validate_glb_v2(glb: &[u8]) -> Result<(), K3Error> {
         glb[bin_hdr + 6],
         glb[bin_hdr + 7],
     ]);
-    if bin_type != GLB_CHUNK_BIN || (bin_len % 4) != 0 || bin_hdr + 8 + bin_len != glb.len() {
+    if bin_type != GLB_CHUNK_BIN || !bin_len.is_multiple_of(4) || bin_hdr + 8 + bin_len != glb.len()
+    {
         return Err(glb_err("invalid GLB BIN chunk framing"));
     }
     Ok(())

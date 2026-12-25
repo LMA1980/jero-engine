@@ -1250,13 +1250,13 @@ pub fn run_public_eval_with_loaded_model<W: Write>(
     };
 
     if let Some(export_path) = config.export_eval.as_deref() {
-        if let Some(parent) = Path::new(export_path).parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|e| K3Error::CapabilityMismatch {
-                    architecture: "export_eval".to_owned(),
-                    reason: format!("failed to create directory for '{export_path}': {e}"),
-                })?;
-            }
+        if let Some(parent) = Path::new(export_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| K3Error::CapabilityMismatch {
+                architecture: "export_eval".to_owned(),
+                reason: format!("failed to create directory for '{export_path}': {e}"),
+            })?;
         }
         let exported_json =
             serde_json::to_string_pretty(&report).map_err(|e| K3Error::CapabilityMismatch {

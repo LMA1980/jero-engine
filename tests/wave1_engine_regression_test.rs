@@ -289,7 +289,7 @@ fn make_valid_quant_bytes(name: &str, quant: QuantType, shape: &[usize], seed: u
                 *b = patterns[(idx + seed as usize) % patterns.len()];
             }
             let scale_f32: [u8; 4] = 0.25_f32.to_le_bytes();
-            for slot in out[payload_len..].chunks_exact_mut(4) {
+            for slot in out[payload_len..].as_chunks_mut::<4>().0 {
                 slot.copy_from_slice(&scale_f32);
             }
             out
@@ -760,7 +760,9 @@ impl ArchRecipe for LogitCaptureRecipe<'_> {
 fn f32_tensor_slice(gguf: &GgufFile<'_>, name: &str) -> Vec<f32> {
     let view = gguf.tensor(name).expect("f32 tensor view");
     view.as_bytes()
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect()
 }

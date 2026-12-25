@@ -2609,10 +2609,9 @@ fn test_tier2_f8_02_throughput_inversely_relates_to_latency() {
     if let (Some(dec_lat), Some(dec_tps)) = (
         val.get("decode_latency_ms").and_then(|v| v.as_f64()),
         val.get("decode_tps").and_then(|v| v.as_f64()),
-    ) {
-        if dec_lat > 0.0 {
-            assert!(dec_tps > 0.0);
-        }
+    ) && dec_lat > 0.0
+    {
+        assert!(dec_tps > 0.0);
     }
 }
 
@@ -3772,19 +3771,19 @@ fn test_tier5_adversarial_metric_mathematical_properties() {
     ]);
     assert!(out.status.success());
 
-    if let Some(stats) = val.get("statistics") {
-        if let Some(ttft) = stats.get("ttft_ms") {
-            let min = ttft.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let mean = ttft.get("mean").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let max = ttft.get("max").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let stddev = ttft.get("stddev").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    if let Some(stats) = val.get("statistics")
+        && let Some(ttft) = stats.get("ttft_ms")
+    {
+        let min = ttft.get("min").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let mean = ttft.get("mean").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let max = ttft.get("max").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let stddev = ttft.get("stddev").and_then(|v| v.as_f64()).unwrap_or(0.0);
 
-            assert!(
-                min <= mean && mean <= max,
-                "min <= mean <= max invariant: min={min}, mean={mean}, max={max}"
-            );
-            assert!(stddev >= 0.0, "stddev must be non-negative: {stddev}");
-        }
+        assert!(
+            min <= mean && mean <= max,
+            "min <= mean <= max invariant: min={min}, mean={mean}, max={max}"
+        );
+        assert!(stddev >= 0.0, "stddev must be non-negative: {stddev}");
     }
 }
 
