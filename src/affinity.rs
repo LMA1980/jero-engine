@@ -103,14 +103,12 @@ pub(crate) fn current_execution_cpu_mask() -> u64 {
     }
     #[cfg(all(not(miri), target_os = "linux"))]
     {
-        if std::env::var_os("K3_CPU_ONLINE_MASK").is_some()
-            || std::env::var_os("K3_SIMULATE_A100").is_some()
+        if (std::env::var_os("K3_CPU_ONLINE_MASK").is_some()
+            || std::env::var_os("K3_SIMULATE_A100").is_some())
+            && let Some(core) = get_current_thread_core()
+            && core < 64
         {
-            if let Some(core) = get_current_thread_core() {
-                if core < 64 {
-                    return 1_u64 << core;
-                }
-            }
+            return 1_u64 << core;
         }
         // SAFETY: `sched_getcpu` has no preconditions.
         let cpu = unsafe { libc::sched_getcpu() };

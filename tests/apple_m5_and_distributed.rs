@@ -20,6 +20,7 @@ use jero_engine::distributed::tls::{
 use jero_engine::distributed::{
     DistributedConfig, DistributedCoordinator, RpcServerConfig, run_rpc_server,
 };
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use jero_engine::memory::{MemoryInspector, SystemMemoryInspector};
 use jero_engine::standalone::{StandaloneConfig, StandaloneTokenizer, run_standalone};
 use jero_engine::{LockedModelWeights, MockMemoryInspector, WorkerPool, resolve_affinity};

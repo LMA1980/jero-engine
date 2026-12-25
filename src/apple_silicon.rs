@@ -6,6 +6,7 @@
 //! `CPUFAMILY_ARM_SOTRA`) plus `pthread_set_qos_class_self_np` and Mach `THREAD_AFFINITY_POLICY`
 //! L2 cluster tagging.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64", not(miri)))]
 use std::sync::OnceLock;
 
 use jero_core::K3Error;
