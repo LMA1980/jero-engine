@@ -824,6 +824,16 @@ fn run_non_causal_arm(
     let mut observed_prefill_cores = 0_u64;
     let mut scratch = jero_core::ScratchWorkspace::new(16 * 1024 * 1024)?;
     let mut logits = vec![0.0_f32; out_len];
+    if repeat_count >= 3 && !is_abort_requested() {
+        logits.fill(0.0);
+        scratch.reset();
+        let mut ctx = jero_core::ExecutionContext::new(&seq_tokens, n_ctx, &mut logits, &mut [])?
+            .with_scratch(&mut scratch);
+        if let (Some(feats), Some((rows, cols))) = (feature_buf.as_deref(), feature_dims) {
+            ctx = ctx.with_feature_input(feats, rows, cols)?;
+        }
+        worker_pool.install(|| recipe.forward_classify(&mut ctx, model_view))?;
+    }
     for _ in 0..repeat_count {
         if is_abort_requested() {
             break;
@@ -964,6 +974,32 @@ fn run_whisper_arm(
     let mut observed_prefill_cores = 0_u64;
     let mut observed_decode_cores = 0_u64;
     let mut any_decode = false;
+    if repeat_count >= 3 && !is_abort_requested() {
+        cross_kv.fill(0.0);
+        self_kv.fill(0.0);
+        logits.fill(0.0);
+        scratch.reset();
+        let warmup_decode = decode_budget.min(1);
+        worker_pool.install(|| -> Result<(), K3Error> {
+            let mut ctx = jero_core::ExecutionContext::new(
+                &sot_prompt,
+                whisper_n_ctx,
+                &mut logits,
+                &mut self_kv,
+            )?
+            .with_scratch(&mut scratch)
+            .with_audio_mel(&mel, whisper_recipe.n_mels, actual_frames)?
+            .with_cross_attn_kv(&mut cross_kv)?;
+            jero_core::ArchRecipe::prefill_step(&whisper_recipe, &mut ctx, model_view)?;
+            if warmup_decode > 0 && !is_abort_requested() {
+                let next_tok = jero_engine::sample_greedy_argmax(ctx.logits()).unwrap_or(0);
+                ctx.reset_scratch();
+                ctx.prepare_decode(next_tok)?;
+                jero_core::ArchRecipe::decode_step(&whisper_recipe, &mut ctx, model_view)?;
+            }
+            Ok(())
+        })?;
+    }
     for _ in 0..repeat_count {
         if is_abort_requested() {
             break;
@@ -1002,9 +1038,10 @@ fn run_whisper_arm(
                 let prefill_elapsed = pass_start.elapsed();
                 let prefill_ns = u64::try_from(prefill_elapsed.as_nanos()).unwrap_or(u64::MAX);
                 let prefill_ms = prefill_elapsed.as_secs_f64() * 1000.0;
+                let effective_prompt_tokens = (actual_frames / 2).max(1) + sot_prompt.len();
                 #[expect(clippy::cast_precision_loss, reason = "throughput ratio")]
                 let prefill_tokens_per_sec = if prefill_ns > 0 {
-                    (sot_prompt.len() as f64) / (prefill_ns as f64 * 1e-9)
+                    (effective_prompt_tokens as f64) / (prefill_ns as f64 * 1e-9)
                 } else {
                     0.0
                 };
@@ -1041,11 +1078,11 @@ fn run_whisper_arm(
                 let total_wall_time_ms = prefill_ms + decode_ms;
                 Ok((
                     bench::ArmSample {
-                        prompt_tokens: sot_prompt.len(),
+                        prompt_tokens: effective_prompt_tokens,
                         timing: jero_engine::PassTiming {
                             ttft_ms: prefill_ms,
                             prefill_ms,
-                            prompt_tokens: sot_prompt.len(),
+                            prompt_tokens: effective_prompt_tokens,
                             prefill_ns,
                             prefill_tokens_per_sec,
                             decode_ms,
@@ -1242,6 +1279,29 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         let mut observed_prefill_cores = 0_u64;
         let mut observed_decode_cores = 0_u64;
         let mut any_decode = false;
+        if repeat_count >= 3 && fault.is_none() && !is_abort_requested() {
+            let mut warmup_kv = SingleSlotKvArena::new_with_mlock(
+                locked_weights.metadata(),
+                n_ctx,
+                locked_weights.is_locked(),
+            )?;
+            let _ = engine.evaluate_prompt_with_pool(
+                recipe.as_ref(),
+                &model_view,
+                &mut warmup_kv,
+                Some(&worker_pool),
+                &prompt_tokens,
+                tokenizer_vocab_size,
+                max_tokens.min(2),
+                |_tok| {
+                    if is_abort_requested() {
+                        Ok(StreamAction::Stop)
+                    } else {
+                        Ok(StreamAction::Continue)
+                    }
+                },
+            )?;
+        }
         for run_idx in 0..repeat_count {
             if is_abort_requested() {
                 break;

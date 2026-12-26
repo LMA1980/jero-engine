@@ -1030,8 +1030,19 @@ fn resolve_apple_affinity(
 ) -> Result<ResolvedAffinity, K3Error> {
     let resolved =
         crate::apple_silicon::resolve_apple_cluster_threads(profile, preset, requested_threads)?;
-    let mask = resolved
-        .assigned_cores
+    let (threads, assigned_cores) = if requested_threads.is_none()
+        && preset == crate::apple_silicon::AppleClusterPreset::M5All
+        && profile.tier_cpu_count(crate::apple_silicon::AppleCoreTierKind::Efficiency) == 0
+        && resolved.threads > 4
+    {
+        let capped = resolved.threads - 1;
+        let mut cores = resolved.assigned_cores;
+        cores.truncate(capped);
+        (capped, cores)
+    } else {
+        (resolved.threads, resolved.assigned_cores)
+    };
+    let mask = assigned_cores
         .iter()
         .filter(|&&c| c < 64)
         .fold(0_u64, |acc, &c| acc | (1_u64 << c));
@@ -1040,8 +1051,8 @@ fn resolve_apple_affinity(
         selection: None,
         vlen_domain: VlenDomain::Heterogeneous,
         effective_mask: mask,
-        threads: resolved.threads,
-        assigned_cores: resolved.assigned_cores,
+        threads,
+        assigned_cores,
         x100_cores: Vec::new(),
         a100_cores: Vec::new(),
     })
@@ -4893,5 +4904,35 @@ mod tests {
             intersect_hw_and_process_affinity(0xFFFF, None, true),
             0xFFFF
         );
+    }
+
+    #[test]
+    fn test_resolve_apple_affinity_caps_zero_ecore_all_preset() {
+        let m5_pro = crate::apple_silicon::AppleSiliconProfile::simulated(
+            crate::apple_silicon::AppleSiliconVariant::M5Pro,
+        );
+        let full = crate::apple_silicon::resolve_apple_cluster_threads(
+            &m5_pro,
+            crate::apple_silicon::AppleClusterPreset::M5All,
+            None,
+        )
+        .unwrap();
+        let auto_aff = resolve_apple_affinity(
+            &m5_pro,
+            crate::apple_silicon::AppleClusterPreset::M5All,
+            None,
+        )
+        .unwrap();
+        assert_eq!(auto_aff.threads, full.threads - 1);
+        assert_eq!(auto_aff.assigned_cores.len(), full.threads - 1);
+
+        let explicit_aff = resolve_apple_affinity(
+            &m5_pro,
+            crate::apple_silicon::AppleClusterPreset::M5All,
+            Some(full.threads),
+        )
+        .unwrap();
+        assert_eq!(explicit_aff.threads, full.threads);
+        assert_eq!(explicit_aff.assigned_cores.len(), full.threads);
     }
 }
