@@ -2349,10 +2349,10 @@ pub fn parse_cgroup_reclaimable_file_bytes(memory_stat: &str) -> u64 {
             if let Ok(bytes) = val_str.parse::<u64>() {
                 return bytes;
             }
-        } else if key == "inactive_file" {
-            if let Ok(bytes) = val_str.parse::<u64>() {
-                inactive_file = Some(bytes);
-            }
+        } else if key == "inactive_file"
+            && let Ok(bytes) = val_str.parse::<u64>()
+        {
+            inactive_file = Some(bytes);
         }
     }
     inactive_file.unwrap_or(0)
@@ -2423,9 +2423,16 @@ impl SystemMemoryInspector {
 
 impl MemoryInspector for SystemMemoryInspector {
     fn available_memory_bytes(&self) -> Result<u64, K3Error> {
-        if let Ok(val) = std::env::var("K3_AVAILABLE_RAM_BYTES") {
-            if let Ok(parsed) = val.trim().parse::<u64>() {
-                return Ok(parsed);
+        if let Ok(val) = std::env::var("K3_AVAILABLE_RAM_BYTES")
+            && let Ok(parsed) = val.trim().parse::<u64>()
+        {
+            return Ok(parsed);
+        }
+
+        #[cfg(all(target_os = "macos", not(miri)))]
+        {
+            if let Some(avail) = query_macos_available_memory_bytes() {
+                return Ok(avail);
             }
         }
 
@@ -2436,19 +2443,19 @@ impl MemoryInspector for SystemMemoryInspector {
                 let Ok(entry) = line else { continue };
                 if let Some(rest) = entry.strip_prefix("MemAvailable:") {
                     let parts: Vec<&str> = rest.split_whitespace().collect();
-                    if let Some(kb_str) = parts.first() {
-                        if let Ok(kb) = kb_str.parse::<u64>() {
-                            host_avail = Some(kb.checked_mul(1024).ok_or(
-                                K3Error::InsufficientLockableMemory {
-                                    required_bytes: 0,
-                                    weight_bytes: 0,
-                                    kv_bytes: 0,
-                                    available_bytes: 0,
-                                    rlimit_memlock_bytes: 0,
-                                },
-                            )?);
-                            break;
-                        }
+                    if let Some(kb_str) = parts.first()
+                        && let Ok(kb) = kb_str.parse::<u64>()
+                    {
+                        host_avail = Some(kb.checked_mul(1024).ok_or(
+                            K3Error::InsufficientLockableMemory {
+                                required_bytes: 0,
+                                weight_bytes: 0,
+                                kv_bytes: 0,
+                                available_bytes: 0,
+                                rlimit_memlock_bytes: 0,
+                            },
+                        )?);
+                        break;
                     }
                 }
             }
@@ -2504,10 +2511,10 @@ impl MemoryInspector for SystemMemoryInspector {
     }
 
     fn rlimit_memlock_bytes(&self) -> Result<u64, K3Error> {
-        if let Ok(val) = std::env::var("K3_RLIMIT_MEMLOCK_BYTES") {
-            if let Ok(parsed) = val.trim().parse::<u64>() {
-                return Ok(parsed);
-            }
+        if let Ok(val) = std::env::var("K3_RLIMIT_MEMLOCK_BYTES")
+            && let Ok(parsed) = val.trim().parse::<u64>()
+        {
+            return Ok(parsed);
         }
 
         let mut rlim = libc::rlimit {
@@ -2529,11 +2536,115 @@ impl MemoryInspector for SystemMemoryInspector {
 
         #[allow(clippy::useless_conversion)]
         if rlim.rlim_cur == libc::RLIM_INFINITY {
+            #[cfg(all(target_os = "macos", not(miri)))]
+            {
+                let total = query_macos_total_memory_bytes().unwrap_or(0);
+                if total > 0 {
+                    let headroom = (total / 5).min(4_u64 * 1024 * 1024 * 1024);
+                    let safe = total
+                        .saturating_sub(headroom)
+                        .min(jero_core::ipc::shm::DEFAULT_LIMIT_MEMLOCK_BYTES);
+                    return Ok(safe);
+                }
+            }
             Ok(u64::MAX)
         } else {
             Ok(rlim.rlim_cur)
         }
     }
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+fn query_macos_total_memory_bytes() -> Option<u64> {
+    unsafe extern "C" {
+        fn sysctlbyname(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *const core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
+    }
+    let mut mem = 0_u64;
+    let mut len = size_of::<u64>();
+    // SAFETY: Valid CStr and writable stack storage matching `u64`.
+    let rc = unsafe {
+        sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&raw mut mem).cast::<core::ffi::c_void>(),
+            &raw mut len,
+            core::ptr::null(),
+            0,
+        )
+    };
+    (rc == 0 && len == size_of::<u64>() && mem > 0).then_some(mem)
+}
+
+#[cfg(all(target_os = "macos", not(miri)))]
+fn query_macos_available_memory_bytes() -> Option<u64> {
+    const HOST_VM_INFO64: core::ffi::c_int = 4;
+    #[repr(C)]
+    #[derive(Default)]
+    struct VmStatistics64 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: core::ffi::c_int,
+            host_info_out: *mut core::ffi::c_int,
+            host_info_out_cnt: *mut u32,
+        ) -> core::ffi::c_int;
+    }
+
+    let mut stats = VmStatistics64::default();
+    let mut count = u32::try_from(size_of::<VmStatistics64>() / size_of::<u32>()).ok()?;
+    // SAFETY: `stats` is zero-initialized repr(C) storage matching `HOST_VM_INFO64_COUNT`.
+    let rc = unsafe {
+        host_statistics64(
+            mach_host_self(),
+            HOST_VM_INFO64,
+            (&raw mut stats).cast::<core::ffi::c_int>(),
+            &raw mut count,
+        )
+    };
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is a POSIX read-only query.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let ps = u64::try_from(page_size).ok().filter(|&v| v > 0)?;
+    if rc == 0 {
+        let reclaimable = u64::from(stats.free_count)
+            .saturating_add(u64::from(stats.inactive_count))
+            .saturating_add(u64::from(stats.speculative_count));
+        if reclaimable > 0 {
+            return Some(reclaimable.saturating_mul(ps));
+        }
+    }
+    query_macos_total_memory_bytes().map(|total| total / 4 * 3)
 }
 
 /// Deterministic mock memory inspector for testing admission boundaries.

@@ -166,7 +166,7 @@ fn decode_tensor_f32_bounded(view: &TensorView<'_>, max_elems: usize) -> Option<
     let mut out = Vec::with_capacity(target_elems);
     match view.quant() {
         QuantType::F32 => {
-            for chunk in bytes.chunks_exact(4).take(target_elems) {
+            for chunk in bytes.as_chunks::<4>().0.iter().take(target_elems) {
                 let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 if !v.is_finite() {
                     return None;
@@ -175,7 +175,7 @@ fn decode_tensor_f32_bounded(view: &TensorView<'_>, max_elems: usize) -> Option<
             }
         }
         QuantType::F16 => {
-            for chunk in bytes.chunks_exact(2).take(target_elems) {
+            for chunk in bytes.as_chunks::<2>().0.iter().take(target_elems) {
                 let v = f16_bits_to_f32(u16::from_le_bytes([chunk[0], chunk[1]]));
                 if !v.is_finite() {
                     return None;
@@ -184,7 +184,7 @@ fn decode_tensor_f32_bounded(view: &TensorView<'_>, max_elems: usize) -> Option<
             }
         }
         QuantType::BF16 => {
-            for chunk in bytes.chunks_exact(2).take(target_elems) {
+            for chunk in bytes.as_chunks::<2>().0.iter().take(target_elems) {
                 let bits = u32::from(u16::from_le_bytes([chunk[0], chunk[1]])) << 16;
                 let v = f32::from_bits(bits);
                 if !v.is_finite() {
@@ -195,7 +195,7 @@ fn decode_tensor_f32_bounded(view: &TensorView<'_>, max_elems: usize) -> Option<
         }
         QuantType::Q8_0 => {
             // Q8_0 block layout: 2-byte LE f16 scale + 32 signed i8 values.
-            for block in bytes.chunks_exact(34) {
+            for block in bytes.as_chunks::<34>().0 {
                 let scale = f16_bits_to_f32(u16::from_le_bytes([block[0], block[1]]));
                 if !scale.is_finite() {
                     return None;

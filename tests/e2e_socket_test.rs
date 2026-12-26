@@ -320,11 +320,11 @@ fn test_e2e_worker_subprocess_lifecycle_and_shutdown() {
     // 4. Connect to child worker listener
     let mut stream_opt = None;
     for _ in 0..50 {
-        if socket_path.exists() {
-            if let Ok(s) = UnixStream::connect(&socket_path) {
-                stream_opt = Some(s);
-                break;
-            }
+        if socket_path.exists()
+            && let Ok(s) = UnixStream::connect(&socket_path)
+        {
+            stream_opt = Some(s);
+            break;
         }
         thread::sleep(std::time::Duration::from_millis(50));
     }

@@ -5,6 +5,7 @@
 //! with RVV 1.0 (`+v`) per ADR-029.
 
 pub mod affinity;
+pub mod apple_silicon;
 #[cfg(feature = "jero-arch-audio")]
 pub mod audio_gen;
 pub mod avatar;
@@ -12,6 +13,7 @@ pub mod cad;
 pub mod capability;
 pub mod certification;
 pub mod chat_template;
+pub mod distributed;
 pub mod draft_heads;
 pub mod engine;
 #[cfg(feature = "jero-kernels-rvv")]
@@ -38,6 +40,7 @@ pub mod speculative;
 pub mod speech;
 #[cfg(feature = "jero-arch-ssm")]
 pub mod ssm;
+pub mod standalone;
 pub mod tutor;
 #[cfg(feature = "jero-arch-video")]
 pub mod video;
@@ -56,6 +59,11 @@ pub use affinity::{
     select_phase_policy, select_phase_policy_for_arch, select_phase_policy_for_arch_with_ime,
     select_phase_policy_with_ime,
 };
+pub use apple_silicon::{
+    AppleClusterPreset, AppleCoreTierKind, ApplePerfLevel, AppleQosClass, AppleSiliconProfile,
+    AppleSiliconVariant, ResolvedAppleCluster, apply_apple_worker_thread_policy,
+    resolve_apple_cluster_threads,
+};
 pub use capability::{
     GgufHyperparams, RecipeRegistry, apply_dory_runtime_overrides_gguf,
     instantiate_recipe_from_gguf_with_tuning, is_dory_family, verify_container_capabilities,
@@ -73,6 +81,10 @@ pub use chat_template::{
     detokenize_excluding_stop_tokens, discover_stop_token_ids, encode_formatted_prompt_utf8_safe,
     format_chat_messages_with_options, format_single_turn_prompt,
     format_single_turn_prompt_with_options,
+};
+pub use distributed::{
+    DistributedConfig, DistributedCoordinator, LayerRange, PipelineStageExecutor, RpcServerConfig,
+    StageOutput, run_distributed, run_rpc_server,
 };
 pub use draft_heads::{
     DEFAULT_MAX_DRAFT_HEAD_LOCKED_BYTES, DraftHeadAdmissionReport, DraftHeadConfig, DraftProposal,
@@ -118,6 +130,7 @@ pub use ssm::{
     lfm2_shortconv_step, resolve_hybrid_layer_schedule,
     resolve_hybrid_layer_schedule_with_metadata,
 };
+pub use standalone::{StandaloneConfig, StandaloneTokenizer, run_standalone};
 #[cfg(feature = "jero-kernels-rvv")]
 pub use weights::repack_tensor_parallel;
 pub use weights::{

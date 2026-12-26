@@ -74,12 +74,11 @@ pub struct PhaseReport {
 fn measure_peak_resident_bytes() -> u64 {
     if let Ok(content) = std::fs::read_to_string("/proc/self/status") {
         for line in content.lines() {
-            if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(kb_str) = rest.split_whitespace().next() {
-                    if let Ok(kb) = kb_str.parse::<u64>() {
-                        return kb.saturating_mul(1024);
-                    }
-                }
+            if let Some(rest) = line.strip_prefix("VmHWM:")
+                && let Some(kb_str) = rest.split_whitespace().next()
+                && let Ok(kb) = kb_str.parse::<u64>()
+            {
+                return kb.saturating_mul(1024);
             }
         }
     }
@@ -458,10 +457,10 @@ pub(crate) fn inject_fault_if_requested(
     vocab: usize,
     generated_tokens: &mut [u32],
 ) {
-    if fault == Some(run) {
-        if let Some(first) = generated_tokens.first_mut() {
-            *first = (*first + 1) % u32::try_from(vocab.max(1)).unwrap_or(1);
-        }
+    if fault == Some(run)
+        && let Some(first) = generated_tokens.first_mut()
+    {
+        *first = (*first + 1) % u32::try_from(vocab.max(1)).unwrap_or(1);
     }
 }
 
@@ -1041,10 +1040,11 @@ pub(crate) fn export_cost_profile_if_requested(
     if let Some(export_path) = &config.export_profile {
         let json_str = serde_json::to_string_pretty(cost_profile)
             .map_err(|e| cap_err("json", format!("failed to serialize cost profile: {e}")))?;
-        if let Some(parent) = std::path::Path::new(export_path).parent() {
-            if !parent.as_os_str().is_empty() && !parent.exists() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Some(parent) = std::path::Path::new(export_path).parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         std::fs::write(export_path, json_str).map_err(|e| {
             cap_err(
