@@ -638,7 +638,7 @@ impl RamLockedDraftHead {
             });
         }
         let d = self.config.hidden_dim;
-        if target_hidden_features.is_empty() || target_hidden_features.len() % d != 0 {
+        if target_hidden_features.is_empty() || !target_hidden_features.len().is_multiple_of(d) {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
                 reason: format!(
@@ -942,8 +942,8 @@ fn extract_optional_f32_head(
         {
             let bytes = view.as_bytes();
             let mut out = Vec::with_capacity(expected_elems);
-            for chunk in bytes.chunks_exact(4) {
-                out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            for &chunk in bytes.as_chunks::<4>().0 {
+                out.push(f32::from_le_bytes(chunk));
             }
             return Some(out);
         }
