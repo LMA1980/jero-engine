@@ -941,6 +941,18 @@ impl ResolvedAffinity {
             .as_ref()
             .and_then(ClusterSelection::split_strategy)
     }
+
+    /// Returns `true` when this affinity configuration represents a unified non-K3 worker pool
+    /// (such as Apple M5 `m5-all`, `m5-super`, `m5-perf`, or `m5-eff`) managed by OS `QoS` tiers
+    /// rather than partitioned `SpacemiT` K3 `X100` (`0x00FF`) / `A100` (`0xFF00`) core bitmasks.
+    #[must_use]
+    pub fn is_unified_non_k3(&self) -> bool {
+        self.cluster.is_none()
+            && !self.is_dual_cluster()
+            && self.x100_cores.is_empty()
+            && self.a100_cores.is_empty()
+            && self.threads > 0
+    }
 }
 
 /// Resolves and validates requested `--cluster`, `--cores`, and `--threads` against the live system

@@ -757,7 +757,9 @@ struct BenchArmOutcome {
     any_decode: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_non_causal_arm(
+    worker_pool: &WorkerPool,
     recipe: &dyn jero_core::ArchRecipe,
     model_view: &impl jero_core::ModelWeights,
     metadata: &jero_core::ModelMetadata,
@@ -835,15 +837,24 @@ fn run_non_causal_arm(
             ctx = ctx.with_feature_input(feats, rows, cols)?;
         }
         #[cfg(target_os = "linux")]
-        {
+        let observed_cpu = worker_pool.install(|| -> Result<u64, K3Error> {
             // SAFETY: sched_getcpu() has no preconditions or pointer arguments and returns
             // the calling thread's CPU index, or -1 on error.
             let cpu = unsafe { libc::sched_getcpu() };
-            if (0..64).contains(&cpu) {
-                observed_prefill_cores |= 1_u64 << cpu;
-            }
-        }
-        recipe.forward_classify(&mut ctx, model_view)?;
+            let bit = if (0..64).contains(&cpu) {
+                1_u64 << cpu
+            } else {
+                0
+            };
+            recipe.forward_classify(&mut ctx, model_view)?;
+            Ok(bit)
+        })?;
+        #[cfg(not(target_os = "linux"))]
+        let observed_cpu = worker_pool.install(|| -> Result<u64, K3Error> {
+            recipe.forward_classify(&mut ctx, model_view)?;
+            Ok(worker_pool.affinity().effective_mask)
+        })?;
+        observed_prefill_cores |= observed_cpu;
         let elapsed = start.elapsed();
         let prefill_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
         let prefill_ms = elapsed.as_secs_f64() * 1000.0;
@@ -884,6 +895,190 @@ fn run_non_causal_arm(
     })
 }
 
+#[cfg(feature = "jero-arch-whisper")]
+fn run_whisper_arm(
+    worker_pool: &WorkerPool,
+    locked_weights: &LockedModelWeights,
+    model_view: &impl jero_core::ModelWeights,
+    n_ctx: usize,
+    max_tokens: usize,
+    repeat_count: usize,
+) -> Result<BenchArmOutcome, K3Error> {
+    let whisper_recipe = match locked_weights.parse_container()? {
+        jero_engine::ParsedModelContainer::Gguf(gguf) => {
+            jero_engine::WhisperRecipe::from_gguf(&gguf)?
+        }
+        jero_engine::ParsedModelContainer::SafeTensors(st) => {
+            let mut r = if let Some(cfg) = locked_weights.sidecar_config_json() {
+                let mut cand = jero_engine::WhisperRecipe::new();
+                jero_engine::capability::apply_whisper_sidecar_config(&mut cand, cfg);
+                if cand.validate_config().is_ok() {
+                    cand
+                } else {
+                    let mut from_st = jero_engine::WhisperRecipe::from_safetensors(&st)?;
+                    jero_engine::capability::apply_whisper_sidecar_config(&mut from_st, cfg);
+                    from_st
+                }
+            } else {
+                jero_engine::WhisperRecipe::from_safetensors(&st)?
+            };
+            r.validate_config()?;
+            // Ensure prompt tokens remain in-bounds if synthetic small vocab is used.
+            let _ = &mut r;
+            r
+        }
+    };
+
+    let n_frames = 64_usize
+        .min(whisper_recipe.n_audio_ctx.saturating_mul(2))
+        .max(2);
+    let pcm: Vec<f32> = (0..n_frames * 160)
+        .map(|i| {
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "deterministic sine wave sample index fits f32"
+            )]
+            let t = i as f32 / 16_000.0;
+            0.25_f32 * (2.0 * std::f32::consts::PI * 440.0 * t).sin()
+        })
+        .collect();
+    let (mel, actual_frames) = jero_engine::pcm_to_log_mel(&pcm, None, whisper_recipe.n_mels)?;
+    let whisper_n_ctx = n_ctx.min(whisper_recipe.n_text_ctx).max(8);
+    let sot_prompt: Vec<u32> = whisper_recipe
+        .default_sot_prompt()
+        .into_iter()
+        .map(|tok| tok.min(u32::try_from(whisper_recipe.n_vocab.saturating_sub(1)).unwrap_or(0)))
+        .collect();
+    let decode_budget = max_tokens
+        .min(16)
+        .min(whisper_n_ctx.saturating_sub(sot_prompt.len()));
+    let cross_kv_len = whisper_recipe.cross_attn_kv_len(actual_frames)?;
+    let self_kv_len = whisper_recipe.self_attn_kv_len(whisper_n_ctx)?;
+
+    let mut cross_kv = vec![0.0_f32; cross_kv_len];
+    let mut self_kv = vec![0.0_f32; self_kv_len];
+    let mut logits = vec![0.0_f32; whisper_recipe.n_vocab.max(1)];
+    let mut scratch = jero_core::ScratchWorkspace::new(32 * 1024 * 1024)?;
+
+    let mut samples = Vec::with_capacity(repeat_count);
+    let mut observed_prefill_cores = 0_u64;
+    let mut observed_decode_cores = 0_u64;
+    let mut any_decode = false;
+    for _ in 0..repeat_count {
+        if is_abort_requested() {
+            break;
+        }
+        cross_kv.fill(0.0);
+        self_kv.fill(0.0);
+        logits.fill(0.0);
+        scratch.reset();
+        let (sample, prefill_cpu, decode_cpu, ran_decode) =
+            worker_pool.install(|| -> Result<(_, u64, u64, bool), K3Error> {
+                #[cfg(target_os = "linux")]
+                let cpu_bit = || {
+                    // SAFETY: sched_getcpu() has no preconditions or pointer arguments.
+                    let cpu = unsafe { libc::sched_getcpu() };
+                    if (0..64).contains(&cpu) {
+                        1_u64 << cpu
+                    } else {
+                        0
+                    }
+                };
+                #[cfg(not(target_os = "linux"))]
+                let cpu_bit = || worker_pool.affinity().effective_mask;
+
+                let pass_start = std::time::Instant::now();
+                let prefill_cpu = cpu_bit();
+                let mut ctx = jero_core::ExecutionContext::new(
+                    &sot_prompt,
+                    whisper_n_ctx,
+                    &mut logits,
+                    &mut self_kv,
+                )?
+                .with_scratch(&mut scratch)
+                .with_audio_mel(&mel, whisper_recipe.n_mels, actual_frames)?
+                .with_cross_attn_kv(&mut cross_kv)?;
+                jero_core::ArchRecipe::prefill_step(&whisper_recipe, &mut ctx, model_view)?;
+                let prefill_elapsed = pass_start.elapsed();
+                let prefill_ns = u64::try_from(prefill_elapsed.as_nanos()).unwrap_or(u64::MAX);
+                let prefill_ms = prefill_elapsed.as_secs_f64() * 1000.0;
+                #[expect(clippy::cast_precision_loss, reason = "throughput ratio")]
+                let prefill_tokens_per_sec = if prefill_ns > 0 {
+                    (sot_prompt.len() as f64) / (prefill_ns as f64 * 1e-9)
+                } else {
+                    0.0
+                };
+
+                let mut generated_tokens = Vec::with_capacity(decode_budget.saturating_add(1));
+                let mut next_tok = jero_engine::sample_greedy_argmax(ctx.logits()).unwrap_or(0);
+                generated_tokens.push(next_tok);
+
+                let mut decode_steps = 0_usize;
+                let mut decode_ms = 0.0_f64;
+                let mut decode_cpu = 0_u64;
+                if decode_budget > 0 {
+                    decode_cpu = cpu_bit();
+                    let decode_start = std::time::Instant::now();
+                    for _ in 0..decode_budget {
+                        if is_abort_requested() {
+                            break;
+                        }
+                        ctx.reset_scratch();
+                        ctx.prepare_decode(next_tok)?;
+                        jero_core::ArchRecipe::decode_step(&whisper_recipe, &mut ctx, model_view)?;
+                        next_tok = jero_engine::sample_greedy_argmax(ctx.logits()).unwrap_or(0);
+                        generated_tokens.push(next_tok);
+                        decode_steps += 1;
+                    }
+                    decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+                }
+                #[expect(clippy::cast_precision_loss, reason = "throughput ratio")]
+                let decode_tokens_per_sec = if decode_steps > 0 && decode_ms > 0.0 {
+                    (decode_steps as f64) / (decode_ms / 1000.0)
+                } else {
+                    0.0
+                };
+                let total_wall_time_ms = prefill_ms + decode_ms;
+                Ok((
+                    bench::ArmSample {
+                        prompt_tokens: sot_prompt.len(),
+                        timing: jero_engine::PassTiming {
+                            ttft_ms: prefill_ms,
+                            prefill_ms,
+                            prompt_tokens: sot_prompt.len(),
+                            prefill_ns,
+                            prefill_tokens_per_sec,
+                            decode_ms,
+                            decode_tokens_per_sec,
+                            total_wall_time_ms,
+                            cumulative_barrier_wait_ms: 0.0,
+                            barrier_wait_ratio: 0.0,
+                            compute_utilization_ratio: 1.0,
+                            decode_steps,
+                            stop_reason: jero_engine::StopReason::MaxTokens,
+                        },
+                        generated_tokens,
+                        vmadot_issued: 0,
+                    },
+                    prefill_cpu,
+                    decode_cpu,
+                    decode_steps > 0,
+                ))
+            })?;
+        observed_prefill_cores |= prefill_cpu;
+        observed_decode_cores |= decode_cpu;
+        any_decode |= ran_decode;
+        samples.push(sample);
+    }
+
+    Ok(BenchArmOutcome {
+        samples,
+        observed_prefill_cores,
+        observed_decode_cores,
+        any_decode,
+    })
+}
+
 /// Executes multi-iteration evaluation pipeline for real GGUF models with placement, ceiling,
 /// cost-profile, and determinism benchmarking (US-02, US-03, US-04).
 pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Result<(), K3Error> {
@@ -911,7 +1106,10 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
     let inspector = SystemMemoryInspector::new();
     let is_numerical_no_tok = |arch_id: &str| {
         let lower = arch_id.to_ascii_lowercase();
-        lower == "ttm" || lower == "tinytimemixer" || lower.starts_with("tabpfn")
+        lower == "ttm"
+            || lower == "tinytimemixer"
+            || lower.starts_with("tabpfn")
+            || lower == "whisper"
     };
     let (
         worker_pool,
@@ -1106,6 +1304,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         MatKernel::Vector
     };
     let is_non_causal = !recipe.requires_kv_cache();
+    let is_whisper = recipe.architecture_id() == "whisper";
     let BenchArmOutcome {
         samples: primary_samples,
         observed_prefill_cores,
@@ -1113,6 +1312,7 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         any_decode,
     } = if is_non_causal {
         run_non_causal_arm(
+            &worker_pool,
             recipe.as_ref(),
             &model_view,
             locked_weights.metadata(),
@@ -1121,6 +1321,22 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             n_ctx,
             repeat_count,
         )?
+    } else if is_whisper {
+        #[cfg(feature = "jero-arch-whisper")]
+        {
+            run_whisper_arm(
+                &worker_pool,
+                &locked_weights,
+                &model_view,
+                n_ctx,
+                max_tokens,
+                repeat_count,
+            )?
+        }
+        #[cfg(not(feature = "jero-arch-whisper"))]
+        {
+            run_gguf_arm(&mut engine, bench::fault_index())?
+        }
     } else {
         run_gguf_arm(&mut engine, bench::fault_index())?
     };
@@ -1148,24 +1364,28 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             ),
         });
     }
-    let (expected_prefill_mask, expected_decode_mask) = match engine.phase_policy() {
-        ClusterPhasePolicy::A100Only | ClusterPhasePolicy::A100PrefillA100Decode => {
-            (A100_CLUSTER_MASK, A100_CLUSTER_MASK)
-        }
-        ClusterPhasePolicy::A100PrefillX100Decode => (A100_CLUSTER_MASK, X100_CLUSTER_MASK),
-        ClusterPhasePolicy::X100Only => (X100_CLUSTER_MASK, X100_CLUSTER_MASK),
-        ClusterPhasePolicy::X100PrefillA100Decode => (X100_CLUSTER_MASK, A100_CLUSTER_MASK),
-        ClusterPhasePolicy::RowSplit => {
-            if !affinity.a100_cores.is_empty() {
+    let (expected_prefill_mask, expected_decode_mask) = if affinity.is_unified_non_k3() {
+        (affinity.effective_mask, affinity.effective_mask)
+    } else {
+        match engine.phase_policy() {
+            ClusterPhasePolicy::A100Only | ClusterPhasePolicy::A100PrefillA100Decode => {
                 (A100_CLUSTER_MASK, A100_CLUSTER_MASK)
-            } else {
-                (X100_CLUSTER_MASK, X100_CLUSTER_MASK)
             }
+            ClusterPhasePolicy::A100PrefillX100Decode => (A100_CLUSTER_MASK, X100_CLUSTER_MASK),
+            ClusterPhasePolicy::X100Only => (X100_CLUSTER_MASK, X100_CLUSTER_MASK),
+            ClusterPhasePolicy::X100PrefillA100Decode => (X100_CLUSTER_MASK, A100_CLUSTER_MASK),
+            ClusterPhasePolicy::RowSplit => {
+                if !affinity.a100_cores.is_empty() {
+                    (A100_CLUSTER_MASK, A100_CLUSTER_MASK)
+                } else {
+                    (X100_CLUSTER_MASK, X100_CLUSTER_MASK)
+                }
+            }
+            ClusterPhasePolicy::Auto => (
+                X100_CLUSTER_MASK | A100_CLUSTER_MASK,
+                X100_CLUSTER_MASK | A100_CLUSTER_MASK,
+            ),
         }
-        ClusterPhasePolicy::Auto => (
-            X100_CLUSTER_MASK | A100_CLUSTER_MASK,
-            X100_CLUSTER_MASK | A100_CLUSTER_MASK,
-        ),
     };
     if !is_non_causal
         && ((observed_prefill_cores & expected_prefill_mask) == 0

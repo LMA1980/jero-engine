@@ -3861,6 +3861,206 @@ pub fn extract_sidecar_usize(config_json: &str, key: &str) -> Option<usize> {
         .filter(|&v| v > 0)
 }
 
+/// Extracts a positive sequence/context length from an adjacent `HuggingFace` sidecar `config.json`
+/// across standard transformer and encoder configuration key names.
+#[must_use]
+pub fn extract_sidecar_context_length(config_json: &str) -> Option<usize> {
+    for key in [
+        "context_length",
+        "max_position_embeddings",
+        "n_positions",
+        "max_seq_len",
+        "seq_length",
+        "max_target_positions",
+        "max_source_positions",
+    ] {
+        if let Some(len) = extract_sidecar_usize(config_json, key) {
+            return Some(len);
+        }
+    }
+    None
+}
+
+/// Normalizes `HuggingFace` sidecar `model_type` aliases to canonical `jero-engine` recipe IDs.
+#[must_use]
+pub fn normalize_sidecar_model_type(raw: &str) -> &str {
+    match raw {
+        "deberta-v2" | "deberta_v2" | "deberta-v3" | "deberta_v3" => "deberta-v3",
+        other => other,
+    }
+}
+
+/// Applies sidecar `config.json` `usize` geometry overrides to a [`jero_arch_whisper::WhisperRecipe`].
+#[cfg(feature = "jero-arch-whisper")]
+pub fn apply_whisper_sidecar_config(
+    recipe: &mut jero_arch_whisper::WhisperRecipe,
+    config_json: &str,
+) {
+    if let Some(v) = extract_sidecar_usize(config_json, "num_mel_bins") {
+        recipe.n_mels = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "max_source_positions") {
+        recipe.n_audio_ctx = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "d_model")
+        .or_else(|| extract_sidecar_usize(config_json, "hidden_size"))
+    {
+        recipe.n_audio_state = v;
+        if extract_sidecar_usize(config_json, "n_text_state").is_none() {
+            recipe.n_text_state = v;
+        }
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "n_text_state") {
+        recipe.n_text_state = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "encoder_attention_heads") {
+        recipe.n_audio_head = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "decoder_attention_heads") {
+        recipe.n_text_head = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "encoder_layers") {
+        recipe.n_audio_layer = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "decoder_layers") {
+        recipe.n_text_layer = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "encoder_ffn_dim") {
+        recipe.audio_ffn_dim = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "decoder_ffn_dim") {
+        recipe.text_ffn_dim = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "max_target_positions") {
+        recipe.n_text_ctx = v;
+    }
+    if let Some(v) = extract_sidecar_usize(config_json, "vocab_size") {
+        recipe.n_vocab = v;
+    }
+}
+
+#[cfg(feature = "jero-arch-whisper")]
+fn hydrate_whisper_sidecar_recipe(
+    model: &SafeTensorsFile<'_>,
+    sidecar_config_json: Option<&str>,
+) -> Option<Box<dyn ArchRecipe>> {
+    let mut recipe = jero_arch_whisper::WhisperRecipe::new();
+    if let Some(cfg) = sidecar_config_json {
+        apply_whisper_sidecar_config(&mut recipe, cfg);
+        if recipe.validate_config().is_ok() {
+            return Some(Box::new(recipe));
+        }
+    }
+    jero_arch_whisper::WhisperRecipe::from_safetensors(model)
+        .ok()
+        .map(|mut r| {
+            if let Some(cfg) = sidecar_config_json {
+                apply_whisper_sidecar_config(&mut r, cfg);
+            }
+            Box::new(r) as Box<dyn ArchRecipe>
+        })
+}
+
+fn hydrate_safetensors_with_sidecar(
+    model: &SafeTensorsFile<'_>,
+    sidecar_config_json: Option<&str>,
+) -> Option<Box<dyn ArchRecipe>> {
+    let header_arch = model.metadata().architecture();
+    let raw_sidecar_arch = sidecar_config_json.and_then(extract_sidecar_model_type);
+    let normalized_sidecar = raw_sidecar_arch
+        .as_deref()
+        .map(normalize_sidecar_model_type);
+
+    #[cfg(feature = "jero-arch-machine")]
+    if (header_arch.is_empty()
+        || header_arch == "unknown"
+        || header_arch == "ttm"
+        || header_arch == "tinytimemixer")
+        && let Some(cfg) = sidecar_config_json
+        && matches!(normalized_sidecar, Some("ttm" | "tinytimemixer"))
+    {
+        return Some(Box::new(
+            jero_arch_machine::TtmRecipe::from_safetensors_with_config(model, cfg),
+        ));
+    }
+
+    if !header_arch.is_empty()
+        && header_arch != "unknown"
+        && let Some(recipe) = RecipeRegistry::instantiate_recipe_from_safetensors(model)
+    {
+        return Some(recipe);
+    }
+
+    if let Some(arch) = normalized_sidecar {
+        #[cfg(feature = "jero-arch-whisper")]
+        if arch == "whisper" {
+            return hydrate_whisper_sidecar_recipe(model, sidecar_config_json);
+        }
+
+        #[cfg(feature = "jero-arch-encoder")]
+        if arch == "deberta-v3" {
+            let mut r = crate::modernbert::DebertaV3Recipe::from_metadata(Some(model.metadata()));
+            if let Some(cfg) = sidecar_config_json {
+                if let Some(v) = extract_sidecar_usize(cfg, "num_hidden_layers") {
+                    r.num_layers = v;
+                }
+                if let Some(v) = extract_sidecar_usize(cfg, "hidden_size") {
+                    r.hidden_dim = v;
+                }
+                if let Some(v) = extract_sidecar_usize(cfg, "num_attention_heads") {
+                    r.n_heads = v.min(r.hidden_dim).max(1);
+                }
+                if r.n_heads > 0 && r.hidden_dim >= r.n_heads {
+                    r.head_dim = (r.hidden_dim / r.n_heads).max(1);
+                }
+                if let Some(b) = extract_sidecar_usize(cfg, "position_buckets")
+                    && b >= 2
+                {
+                    r.max_relative_positions = b / 2;
+                }
+            }
+            return Some(Box::new(r));
+        }
+
+        #[cfg(feature = "jero-arch-encoder")]
+        if matches!(
+            arch,
+            "modernbert" | "bert" | "nomic-bert" | "bge" | "jina-bert"
+        ) && let Some(mut r) =
+            crate::modernbert::ModernBertRecipe::from_metadata(arch, Some(model.metadata()))
+        {
+            if let Some(cfg) = sidecar_config_json {
+                if let Some(v) = extract_sidecar_usize(cfg, "num_hidden_layers") {
+                    r.num_layers = v;
+                }
+                if let Some(v) = extract_sidecar_usize(cfg, "hidden_size") {
+                    r.hidden_dim = v;
+                }
+                if let Some(v) = extract_sidecar_usize(cfg, "intermediate_size") {
+                    r.ffn_dim = v;
+                }
+                if let Some(v) = extract_sidecar_usize(cfg, "num_attention_heads") {
+                    r.n_heads = v.min(r.hidden_dim).max(1);
+                }
+                if r.n_heads > 0 && r.hidden_dim >= r.n_heads {
+                    r.head_dim = (r.hidden_dim / r.n_heads).max(1);
+                }
+            }
+            return Some(Box::new(r));
+        }
+
+        let mut params = GgufHyperparams::from_metadata(model.metadata());
+        arch.clone_into(&mut params.architecture);
+        if let Some(recipe) =
+            RecipeRegistry::instantiate_from_hyperparams(&params, Some(model.metadata()))
+        {
+            return Some(recipe);
+        }
+    }
+
+    RecipeRegistry::instantiate_recipe_from_safetensors(model)
+}
+
 fn validate_recipe_against_metadata(
     recipe: &dyn ArchRecipe,
     params: &GgufHyperparams,
@@ -3971,29 +4171,13 @@ pub fn verify_safetensors_capabilities_with_sidecar(
 ) -> Result<Box<dyn ArchRecipe>, K3Error> {
     let header_arch = model.metadata().architecture();
     let sidecar_arch = sidecar_config_json.and_then(extract_sidecar_model_type);
-    let sidecar_ctx =
-        sidecar_config_json.and_then(|cfg| extract_sidecar_usize(cfg, "context_length"));
+    let normalized_sidecar = sidecar_arch.as_deref().map(normalize_sidecar_model_type);
+    let sidecar_ctx = sidecar_config_json.and_then(extract_sidecar_context_length);
 
-    #[cfg(feature = "jero-arch-machine")]
-    let recipe_opt: Option<Box<dyn ArchRecipe>> = if (header_arch.is_empty()
-        || header_arch == "unknown"
-        || header_arch == "ttm"
-        || header_arch == "tinytimemixer")
-        && let Some(cfg) = sidecar_config_json
-        && matches!(sidecar_arch.as_deref(), Some("ttm" | "tinytimemixer"))
-    {
-        Some(Box::new(
-            jero_arch_machine::TtmRecipe::from_safetensors_with_config(model, cfg),
-        ))
-    } else {
-        RecipeRegistry::instantiate_recipe_from_safetensors(model)
-    };
-    #[cfg(not(feature = "jero-arch-machine"))]
-    let recipe_opt: Option<Box<dyn ArchRecipe>> =
-        RecipeRegistry::instantiate_recipe_from_safetensors(model);
+    let recipe_opt = hydrate_safetensors_with_sidecar(model, sidecar_config_json);
 
     let effective_arch = if header_arch.is_empty() || header_arch == "unknown" {
-        sidecar_arch.as_deref().unwrap_or(header_arch)
+        normalized_sidecar.unwrap_or(header_arch)
     } else {
         header_arch
     };
@@ -5491,6 +5675,49 @@ mod tests {
                     panic!("instantiate_recipe_from_safetensors('{arch}') returned None")
                 });
             assert_eq!(from_st.architecture_id(), arch);
+        }
+    }
+
+    #[test]
+    fn test_safetensors_sidecar_config_normalization_and_hydration() {
+        assert_eq!(normalize_sidecar_model_type("deberta-v2"), "deberta-v3");
+        assert_eq!(normalize_sidecar_model_type("deberta_v2"), "deberta-v3");
+        assert_eq!(normalize_sidecar_model_type("whisper"), "whisper");
+        assert_eq!(
+            extract_sidecar_context_length(r#"{"max_position_embeddings": 512}"#),
+            Some(512)
+        );
+        assert_eq!(
+            extract_sidecar_context_length(r#"{"max_target_positions": 448}"#),
+            Some(448)
+        );
+        assert_eq!(
+            extract_sidecar_context_length(r#"{"context_length": 256, "n_positions": 128}"#),
+            Some(256)
+        );
+
+        let empty_st_bytes = jero_core::safetensors::test_helpers::create_synthetic_safetensors(
+            &[("format", "pt")],
+            &[],
+        );
+        let st = SafeTensorsFile::from_bytes(&empty_st_bytes).expect("parse empty safetensors");
+
+        #[cfg(feature = "jero-arch-encoder")]
+        {
+            let deberta_cfg = r#"{"model_type":"deberta-v2","hidden_size":768,"num_hidden_layers":12,"num_attention_heads":12,"max_position_embeddings":512,"position_buckets":256}"#;
+            let recipe = verify_safetensors_capabilities_with_sidecar(&st, Some(deberta_cfg))
+                .expect("deberta-v2 sidecar hydrates as deberta-v3");
+            assert_eq!(recipe.architecture_id(), "deberta-v3");
+            assert!(!recipe.requires_kv_cache());
+        }
+
+        #[cfg(feature = "jero-arch-whisper")]
+        {
+            let whisper_cfg = r#"{"model_type":"whisper","d_model":1280,"encoder_layers":32,"decoder_layers":4,"encoder_attention_heads":20,"decoder_attention_heads":20,"encoder_ffn_dim":5120,"decoder_ffn_dim":5120,"num_mel_bins":128,"max_source_positions":1500,"max_target_positions":448,"vocab_size":51866}"#;
+            let recipe = verify_safetensors_capabilities_with_sidecar(&st, Some(whisper_cfg))
+                .expect("whisper sidecar hydrates");
+            assert_eq!(recipe.architecture_id(), "whisper");
+            assert!(recipe.requires_kv_cache());
         }
     }
 }

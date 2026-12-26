@@ -616,6 +616,23 @@ pub(crate) fn verify_cluster_masks(
     observed_matmul: u64,
     observed_vector: u64,
 ) -> Result<(), K3Error> {
+    if affinity.is_unified_non_k3() {
+        let allowed = affinity.effective_mask;
+        if observed_matmul == 0
+            || (observed_matmul & !allowed) != 0
+            || observed_vector == 0
+            || (observed_vector & !allowed) != 0
+        {
+            return Err(K3Error::AffinityError {
+                requested_mask: allowed,
+                requested_threads: affinity.threads,
+                reason: format!(
+                    "unified worker pool execution mask mismatch (matmul cpus 0x{observed_matmul:04X}, vector cpus 0x{observed_vector:04X}, allowed 0x{allowed:04X})"
+                ),
+            });
+        }
+        return Ok(());
+    }
     let (expected_matmul, expected_vector) = expected_phase_masks(plan);
     let missing_expected_cluster = |expected: u64, observed: u64| -> bool {
         observed == 0
