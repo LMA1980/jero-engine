@@ -434,6 +434,7 @@ fn lane_error(lane: Lane) -> K3Error {
 fn validate_lane(pool: &WorkerPool, lane: Lane) -> Result<(), K3Error> {
     if (pool.x100_pool().is_some() && pool.a100_pool().is_some())
         || pool.affinity().cluster == Some(lane.preset())
+        || pool.affinity().is_unified_non_k3()
     {
         Ok(())
     } else {
@@ -451,7 +452,8 @@ where
             Lane::A100 => a.execute_scoped(&task),
         }
         Ok(())
-    } else if pool.affinity().cluster == Some(lane.preset()) {
+    } else if pool.affinity().cluster == Some(lane.preset()) || pool.affinity().is_unified_non_k3()
+    {
         pool.execute_scoped(&task);
         Ok(())
     } else {

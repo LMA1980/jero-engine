@@ -198,6 +198,30 @@ pub fn load_diag_tokenizer(
         ))),
         ParsedModelContainer::SafeTensors(st) => {
             if let Some(parent) = model_path.parent() {
+                if let Some(stem) = model_path.file_stem().and_then(|s| s.to_str()) {
+                    let stem_gguf_tok = parent.join(format!("{stem}.tokenizer.gguf"));
+                    if stem_gguf_tok.is_file()
+                        && let Ok(bytes) = std::fs::read(&stem_gguf_tok)
+                        && let Ok(gguf_tok) = GgufFile::parse(&bytes)
+                        && let Ok(tok) = GgufTokenizer::from_gguf(&gguf_tok)
+                    {
+                        return Ok(DiagTokenizer::Gguf(Box::new(tok)));
+                    }
+                    let stem_hf_json = parent.join(format!("{stem}.tokenizer.json"));
+                    if stem_hf_json.is_file() {
+                        let stem_cfg = parent.join(format!("{stem}.tokenizer_config.json"));
+                        let dir_cfg = parent.join("tokenizer_config.json");
+                        let cfg_opt = if stem_cfg.is_file() {
+                            Some(stem_cfg.as_path())
+                        } else if dir_cfg.is_file() {
+                            Some(dir_cfg.as_path())
+                        } else {
+                            None
+                        };
+                        let tok = load_hf_tokenizer_from_files(&stem_hf_json, cfg_opt)?;
+                        return Ok(DiagTokenizer::Hf(Box::new(tok)));
+                    }
+                }
                 let gguf_tok_path = parent.join("tokenizer.gguf");
                 if gguf_tok_path.is_file()
                     && let Ok(bytes) = std::fs::read(&gguf_tok_path)
@@ -560,5 +584,51 @@ impl DiagTokenizer {
                 stopped: false,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::SystemMemoryInspector;
+
+    #[test]
+    fn test_load_diag_tokenizer_resolves_stem_sidecar_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "jero_diag_stem_tok_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let st_path = dir.join("sample_model.safetensors");
+        let tok_path = dir.join("sample_model.tokenizer.json");
+        let st_bytes = jero_core::safetensors::test_helpers::create_synthetic_safetensors(
+            &[("model_type", "bert")],
+            &[],
+        );
+        let tok_json = r#"{
+            "model": {
+                "type": "WordPiece",
+                "vocab": {"[UNK]": 0, "[CLS]": 1, "[SEP]": 2, "hello": 3, "world": 4},
+                "unk_token": "[UNK]"
+            }
+        }"#;
+        let cfg_path = dir.join("sample_model.config.json");
+        std::fs::write(
+            &cfg_path,
+            r#"{"model_type":"bert","max_position_embeddings":64}"#,
+        )
+        .expect("write cfg");
+        std::fs::write(&st_path, st_bytes).expect("write st");
+        std::fs::write(&tok_path, tok_json).expect("write tok");
+
+        let inspector = SystemMemoryInspector::new();
+        let (weights, _, _) = LockedModelWeights::open_with_options(&st_path, 64, &inspector, true)
+            .expect("open synthetic bert safetensors with sidecar");
+        let tok = load_diag_tokenizer(&st_path, &weights)
+            .expect("stem tokenizer.json should be resolved");
+        assert!(tok.vocab_size() >= 5);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
