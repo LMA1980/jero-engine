@@ -172,6 +172,470 @@ pub fn estimate_dory_kv_cache_bytes(
         })
 }
 
+/// Returns `true` if `tensor_name` matches a Gemma 3n Per-Layer Embedding (`PLE`) table alias
+/// that should be classified as `SparseRandom` for demand-paged `NVMe` access rather than eager
+/// dense repacking.
+#[must_use]
+pub(crate) fn is_gemma3n_ple_tensor_name(tensor_name: &str) -> bool {
+    matches!(
+        tensor_name,
+        "per_layer_token_embd.weight"
+            | "per_layer_embed_tokens.weight"
+            | "embed_tokens_per_layer.weight"
+    ) || tensor_name.ends_with("per_layer_token_embd.weight")
+        || tensor_name.ends_with("per_layer_embed_tokens.weight")
+        || tensor_name.ends_with("embed_tokens_per_layer.weight")
+}
+
+/// Computed attention KV + per-virtual-`'M'`-pass GDP state layout for a `dory2` model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Dory2ArenaLayout {
+    pub(crate) attn_layers: usize,
+    pub(crate) head_count_kv: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) attn_elements: usize,
+    pub(crate) gdp_elements: usize,
+    pub(crate) total_elements: usize,
+}
+
+#[cfg(feature = "jero-arch-dory")]
+pub(crate) fn compute_dory2_arena_layout_from_recipe(
+    recipe: &jero_arch_dory::Dory2Recipe,
+    n_ctx: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<Dory2ArenaLayout, K3Error> {
+    if n_ctx == 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "dory2".to_owned(),
+            reason: "requested context length n_ctx must be greater than zero".to_owned(),
+        });
+    }
+    let mut configured = recipe.clone();
+    if let Some(loops) = loop_override {
+        configured = configured.with_loops(loops)?;
+    }
+    if let Some(raw_mode) = mode_override {
+        configured.kv_cache_mode = jero_arch_dory::Dory2Recipe::parse_kv_cache_mode(raw_mode)?;
+    }
+    configured.validate_hyperparams()?;
+
+    let full_tokens = n_ctx
+        .div_ceil(KV_BLOCK_SIZE)
+        .checked_mul(KV_BLOCK_SIZE)
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "dory2 block-aligned tokens overflowed usize".to_owned(),
+        })?;
+    let attn_layers = configured.attention_kv_layer_count()?;
+    let head_count_kv = configured.num_kv_heads as usize;
+    let head_dim = configured.head_dim as usize;
+    let attn_elements = attn_layers
+        .checked_mul(2)
+        .and_then(|v| v.checked_mul(head_count_kv))
+        .and_then(|v| v.checked_mul(head_dim))
+        .and_then(|v| v.checked_mul(full_tokens))
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "dory2 attention kv elements overflowed usize".to_owned(),
+        })?;
+    // GDP [sk, sv, hv] + conv1d state stays isolated per virtual 'M' pass regardless of kv_cache_mode.
+    let gdp_elements = configured.gdp_state_f32_len()?;
+    let total_elements =
+        attn_elements
+            .checked_add(gdp_elements)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "dory2 combined KV + GDP elements overflowed usize".to_owned(),
+            })?;
+    Ok(Dory2ArenaLayout {
+        attn_layers,
+        head_count_kv,
+        head_dim,
+        attn_elements,
+        gdp_elements,
+        total_elements,
+    })
+}
+
+#[cfg(feature = "jero-arch-dory")]
+fn hydrate_dory2_recipe_from_metadata(metadata: &ModelMetadata) -> jero_arch_dory::Dory2Recipe {
+    let mut recipe = jero_arch_dory::Dory2Recipe::new();
+    if let Some(dim) = u32::try_from(metadata.embedding_dim())
+        .ok()
+        .filter(|&v| v > 0)
+    {
+        recipe.hidden_dim = dim;
+    }
+    if let Some(ffn) = metadata
+        .feed_forward_length()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+    {
+        recipe.ffn_dim = ffn;
+    }
+    if let Some(nh) = u32::try_from(metadata.head_count()).ok().filter(|&v| v > 0) {
+        recipe.num_heads = nh;
+    }
+    if let Some(nkv) = u32::try_from(metadata.head_count_kv())
+        .ok()
+        .filter(|&v| v > 0)
+    {
+        recipe.num_kv_heads = nkv;
+    }
+    if let Some(kl) = metadata
+        .key_length()
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&v| v > 0)
+    {
+        recipe.head_dim = kl;
+    } else if recipe.hidden_dim != 3072 && recipe.num_heads > 0 {
+        recipe.head_dim = (recipe.hidden_dim / recipe.num_heads).max(2);
+    }
+    if let Some(eps) = metadata.rms_norm_eps() {
+        recipe.rms_norm_eps = eps;
+    }
+    if let Some(freq) = metadata.rope_freq_base() {
+        recipe.rope_theta = freq;
+    }
+    if let Some(vs) = metadata.vocab_size().filter(|&v| v > 0) {
+        recipe.vocab_size = vs;
+    }
+    if let Some(dory) = metadata.dory() {
+        recipe.n_input_layers = dory.input_layer_count();
+        recipe.n_recurrent_layers = dory.recurrent_layer_count();
+        recipe.n_output_layers = dory.output_layer_count();
+        recipe.n_loops = dory.num_loops();
+        recipe.kv_cache_mode = match dory.recurrent_kv_cache_mode() {
+            DoryKvCacheMode::PerLoop => jero_arch_dory::DoryKvCacheMode::PerLoop,
+            DoryKvCacheMode::LastLoop => jero_arch_dory::DoryKvCacheMode::LastLoop,
+        };
+        if !dory.layer_pattern().is_empty() {
+            recipe = recipe.with_layer_pattern(dory.layer_pattern().to_owned());
+        }
+    }
+    if recipe.hidden_dim >= 2 && recipe.loop_cond_hidden_size > recipe.hidden_dim {
+        recipe.loop_cond_hidden_size = (recipe.hidden_dim & !1).max(2);
+    }
+    if recipe.loop_adapter_rank > recipe.hidden_dim {
+        recipe.loop_adapter_rank = recipe.hidden_dim;
+    }
+    recipe
+}
+
+#[cfg(feature = "jero-arch-dory")]
+pub(crate) fn hydrate_dory2_recipe_from_gguf_for_sizing(
+    gguf: &jero_core::GgufFile<'_>,
+) -> Result<jero_arch_dory::Dory2Recipe, K3Error> {
+    if let Ok(recipe) = jero_arch_dory::Dory2Recipe::from_gguf(gguf) {
+        return Ok(recipe);
+    }
+    if gguf.architecture() != "dory2" {
+        return jero_arch_dory::Dory2Recipe::from_gguf(gguf);
+    }
+    let mut recipe = hydrate_dory2_recipe_from_metadata(gguf.metadata());
+    let read_u32 = |key: &str| {
+        gguf.metadata_value(key)
+            .and_then(jero_core::GgufValue::as_u32)
+    };
+    if let Some(v) = read_u32("dory2.input_layer_count") {
+        recipe.n_input_layers = v;
+    }
+    if let Some(v) = read_u32("dory2.recurrent_layer_count") {
+        recipe.n_recurrent_layers = v;
+    }
+    if let Some(v) = read_u32("dory2.output_layer_count") {
+        recipe.n_output_layers = v;
+    }
+    if let Some(v) = read_u32("dory2.num_loops").or_else(|| read_u32("dory2.n_loops")) {
+        recipe = recipe.with_loops(v)?;
+    }
+    if let Some(pat) = gguf
+        .metadata_value("dory2.layer_pattern")
+        .and_then(jero_core::GgufValue::as_str)
+    {
+        recipe = recipe.with_layer_pattern(pat.to_owned());
+    }
+    if let Some(mode) = gguf
+        .metadata_value("dory2.recurrent_kv_cache_mode")
+        .and_then(jero_core::GgufValue::as_str)
+    {
+        recipe.kv_cache_mode = jero_arch_dory::Dory2Recipe::parse_kv_cache_mode(mode)?;
+    }
+    if let Some(v) = read_u32("dory2.loop_conditioning.hidden_size") {
+        recipe.loop_cond_hidden_size = v;
+    }
+    if let Some(v) = read_u32("dory2.loop_adapter_rank") {
+        recipe.loop_adapter_rank = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.conv_kernel") {
+        recipe.ssm_conv_kernel = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.inner_size") {
+        recipe.ssm_d_inner = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.state_size") {
+        recipe.ssm_d_state = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.time_step_rank") {
+        recipe.ssm_dt_rank = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.group_count") {
+        recipe.ssm_n_group = v;
+    }
+    if let Some(v) = read_u32("dory2.ssm.householder_count") {
+        recipe.ssm_n_householder = v;
+    }
+    recipe.validate_hyperparams()?;
+    Ok(recipe)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "computes dory2 attention KV + GDP state across both compiled and fallback feature paths"
+)]
+pub(crate) fn compute_dory2_arena_layout(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<Dory2ArenaLayout, K3Error> {
+    if n_ctx == 0 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: metadata.architecture().to_owned(),
+            reason: "requested context length n_ctx must be greater than zero".to_owned(),
+        });
+    }
+    if metadata.context_length() > 0 && n_ctx > metadata.context_length() {
+        return Err(K3Error::ContextLengthExceeded {
+            requested_tokens: n_ctx,
+            max_context_tokens: metadata.context_length(),
+        });
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    {
+        let recipe = hydrate_dory2_recipe_from_metadata(metadata);
+        compute_dory2_arena_layout_from_recipe(&recipe, n_ctx, loop_override, mode_override)
+    }
+
+    #[cfg(not(feature = "jero-arch-dory"))]
+    {
+        const FALLBACK_PATTERN: &str = "M-M-M-*-M-M-*-M-M-M-*-M-M-M-*-M-M-M-*-M-M-M-*-M-M-*-";
+        let (n_input, n_recurrent, n_output, default_loops, default_mode, pattern) =
+            if let Some(dory) = metadata.dory() {
+                (
+                    dory.input_layer_count(),
+                    dory.recurrent_layer_count(),
+                    dory.output_layer_count(),
+                    dory.num_loops(),
+                    dory.recurrent_kv_cache_mode(),
+                    dory.layer_pattern(),
+                )
+            } else {
+                (
+                    14_u32,
+                    24_u32,
+                    14_u32,
+                    2_u32,
+                    DoryKvCacheMode::PerLoop,
+                    FALLBACK_PATTERN,
+                )
+            };
+        let n_loops = loop_override.unwrap_or(default_loops);
+        if n_loops == 0 || n_loops > 4 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory2".to_owned(),
+                reason: format!("dory2.num_loops must be in 1..=4, got {n_loops}"),
+            });
+        }
+        let kv_mode = match mode_override {
+            Some(raw) => DoryKvCacheMode::parse_mode(raw)?,
+            None => default_mode,
+        };
+        let n_phys = (n_input + n_recurrent + n_output) as usize;
+        if pattern.len() < n_phys {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "dory2".to_owned(),
+                reason: format!(
+                    "dory2.layer_pattern length ({}) shorter than physical layer count ({n_phys})",
+                    pattern.len()
+                ),
+            });
+        }
+        let mut attn_layers = 0_usize;
+        let mut gdp_slots = 0_usize;
+        for (p, ch) in pattern.chars().take(n_phys).enumerate() {
+            let p_u32 = u32::try_from(p).unwrap_or(0);
+            let is_rec = p_u32 >= n_input && p_u32 < (n_input + n_recurrent);
+            match ch {
+                '*' => {
+                    attn_layers += if is_rec && kv_mode == DoryKvCacheMode::PerLoop {
+                        n_loops as usize
+                    } else {
+                        1
+                    };
+                }
+                'M' => {
+                    gdp_slots += if is_rec { n_loops as usize } else { 1 };
+                }
+                '-' => {}
+                other => {
+                    return Err(K3Error::CapabilityMismatch {
+                        architecture: "dory2".to_owned(),
+                        reason: format!("invalid dory2 sub-layer char '{other}' at layer {p}"),
+                    });
+                }
+            }
+        }
+        let head_count_kv = metadata.head_count_kv().max(1);
+        let head_dim = metadata
+            .key_length()
+            .unwrap_or_else(|| {
+                if metadata.head_count() > 0 {
+                    (metadata.embedding_dim() / metadata.head_count()).max(1)
+                } else {
+                    128
+                }
+            })
+            .max(1);
+        let full_tokens = n_ctx.div_ceil(KV_BLOCK_SIZE) * KV_BLOCK_SIZE;
+        let attn_elements = attn_layers
+            .checked_mul(2)
+            .and_then(|v| v.checked_mul(head_count_kv))
+            .and_then(|v| v.checked_mul(head_dim))
+            .and_then(|v| v.checked_mul(full_tokens))
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "dory2 attention kv elements overflowed usize".to_owned(),
+            })?;
+        let d_conv = metadata.ssm_conv_kernel().unwrap_or(4).max(2);
+        let d_inner = metadata.ssm_inner_size().unwrap_or(3072).max(1);
+        let d_state = metadata.ssm_state_size().unwrap_or(64).max(1);
+        let n_group = metadata.ssm_group_count().unwrap_or(8).max(1);
+        let m_hh = 3_usize;
+        let conv_dim = m_hh * d_inner + (m_hh + 1) * n_group * d_state;
+        let per_m_elems = (d_conv - 1) * conv_dim + d_state * d_inner;
+        let gdp_elements =
+            gdp_slots
+                .checked_mul(per_m_elems)
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: "kv_cache".to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: usize::MAX,
+                    reason: "dory2 GDP elements overflowed usize".to_owned(),
+                })?;
+        let total_elements =
+            attn_elements
+                .checked_add(gdp_elements)
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: "kv_cache".to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: usize::MAX,
+                    reason: "dory2 total elements overflowed usize".to_owned(),
+                })?;
+        Ok(Dory2ArenaLayout {
+            attn_layers,
+            head_count_kv,
+            head_dim,
+            attn_elements,
+            gdp_elements,
+            total_elements,
+        })
+    }
+}
+
+/// Estimates raw unaligned single-slot hybrid arena bytes for a `dory2` looped architecture:
+/// full-attention `'*'` KV cache (`last_loop` shares recurrent `'*'` slots; `per_loop` keeps
+/// distinct slots per loop) **plus** distinct per-virtual-`'M'`-pass Gated `DeltaProduct`
+/// `[sk, sv, hv]` and `conv1d` recurrent state bytes.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] if `n_ctx == 0`, `loop_override` is outside `1..=4`,
+/// `mode_override` is invalid, or the `dory2` layer pattern is malformed.
+/// Returns [`K3Error::ContextLengthExceeded`] if `n_ctx` exceeds `metadata.context_length()`.
+pub fn estimate_dory2_kv_cache_bytes(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<usize, K3Error> {
+    let layout = compute_dory2_arena_layout(metadata, n_ctx, loop_override, mode_override)?;
+    layout
+        .total_elements
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "dory2 raw kv+gdp bytes overflowed usize".to_owned(),
+        })
+}
+
+/// Estimates raw unaligned single-slot hybrid arena bytes from a hydrated [`jero_arch_dory::Dory2Recipe`].
+///
+/// # Errors
+///
+/// Same as [`estimate_dory2_kv_cache_bytes`].
+#[cfg(feature = "jero-arch-dory")]
+pub fn estimate_dory2_kv_cache_bytes_from_recipe(
+    recipe: &jero_arch_dory::Dory2Recipe,
+    n_ctx: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<usize, K3Error> {
+    let layout =
+        compute_dory2_arena_layout_from_recipe(recipe, n_ctx, loop_override, mode_override)?;
+    layout
+        .total_elements
+        .checked_mul(size_of::<f32>())
+        .ok_or_else(|| K3Error::TensorBoundsError {
+            tensor_name: "kv_cache".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: "dory2 raw kv+gdp bytes overflowed usize".to_owned(),
+        })
+}
+
+/// Estimates raw unaligned single-slot hybrid arena bytes directly from a parsed `dory2` [`jero_core::GgufFile`].
+///
+/// # Errors
+///
+/// Same as [`estimate_dory2_kv_cache_bytes`].
+#[cfg(feature = "jero-arch-dory")]
+pub fn estimate_dory2_kv_cache_bytes_from_gguf(
+    gguf: &jero_core::GgufFile<'_>,
+    n_ctx: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<usize, K3Error> {
+    if gguf.metadata().context_length() > 0 && n_ctx > gguf.metadata().context_length() {
+        return Err(K3Error::ContextLengthExceeded {
+            requested_tokens: n_ctx,
+            max_context_tokens: gguf.metadata().context_length(),
+        });
+    }
+    let recipe = hydrate_dory2_recipe_from_gguf_for_sizing(gguf)?;
+    estimate_dory2_kv_cache_bytes_from_recipe(&recipe, n_ctx, loop_override, mode_override)
+}
+
 /// Per-layer KV cache retention policy for hybrid local sliding-window and global full-context
 /// architectures (such as `gemma2`, `gemma3`, and `gemma4`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,8 +776,9 @@ pub(crate) const fn is_pure_recurrent_arch(arch: &str) -> bool {
     matches!(arch.as_bytes(), b"mamba" | b"mamba2" | b"rwkv6" | b"rwkv7")
 }
 
-/// Returns `true` when `arch` interleaves attention layers with SSM/short-conv layers (`jamba`,
-/// `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`, `lfm3`, `nemotron_h`, `nemotron_h_moe`).
+/// Returns `true` when `arch` interleaves attention layers with SSM/short-conv/linear-attention layers
+/// (`jamba`, `zamba2`, `granitehybrid`, `lfm2`, `lfm2moe`, `lfm3`, `nemotron_h`, `nemotron_h_moe`,
+/// `falcon-h1`, `zaya1`, `metis16`, `plamo2`, `qwen3next`, `kimi_linear`, `kimi_k3`, `bailingmoe3`).
 #[must_use]
 pub(crate) const fn is_hybrid_ssm_arch(arch: &str) -> bool {
     matches!(
@@ -326,6 +791,14 @@ pub(crate) const fn is_hybrid_ssm_arch(arch: &str) -> bool {
             | b"lfm3"
             | b"nemotron_h"
             | b"nemotron_h_moe"
+            | b"falcon-h1"
+            | b"zaya1"
+            | b"metis16"
+            | b"plamo2"
+            | b"qwen3next"
+            | b"kimi_linear"
+            | b"kimi_k3"
+            | b"bailingmoe3"
     )
 }
 
@@ -472,7 +945,9 @@ pub(crate) fn default_hybrid_layer_schedule(arch: &str, num_layers: usize) -> Ve
     for idx in 0..num_layers {
         let is_attn = match arch {
             "jamba" | "zamba2" => idx % 8 == 4,
-            "granitehybrid" | "nemotron_h" | "nemotron_h_moe" => idx % 8 == 7,
+            "granitehybrid" | "nemotron_h" | "nemotron_h_moe" | "plamo2" => idx % 8 == 7,
+            "zaya1" | "qwen3next" | "kimi_linear" | "kimi_k3" | "bailingmoe3" => idx % 4 == 3,
+            "metis16" => idx % 6 == 5,
             "lfm2" | "lfm2moe" | "lfm3" => matches!(idx % 16, 2 | 5 | 8 | 10 | 12 | 14),
             _ => true,
         };
@@ -648,12 +1123,38 @@ pub(crate) fn infer_kv_head_geom(metadata: &ModelMetadata) -> (usize, usize) {
     (head_count_kv, head_dim)
 }
 
-/// Estimates raw KV + O(1) recurrent arena bytes for a single slot of a hybrid SSM/attention model.
+/// Estimates raw KV/MLA + O(1) recurrent arena bytes for a single slot of a hybrid SSM/attention model.
+#[expect(
+    clippy::too_many_lines,
+    reason = "routes hybrid SSM, Falcon-H1, Zaya1/Metis16/PLaMo2, Kimi KDA+MLA, and standard hybrid KV+recurrent sizing"
+)]
 pub(crate) fn estimate_hybrid_raw_bytes_per_slot(
     metadata: &ModelMetadata,
     n_ctx: usize,
     blocks_per_slot: usize,
 ) -> Result<usize, K3Error> {
+    let arch = metadata.architecture();
+    #[cfg(feature = "jero-arch-ssm")]
+    match arch {
+        "falcon-h1" => {
+            let recipe = jero_arch_ssm::FalconH1Recipe::from_metadata(metadata);
+            return jero_arch_ssm::estimate_falcon_h1_state_bytes(&recipe, n_ctx);
+        }
+        "zaya1" => {
+            let recipe = jero_arch_ssm::Zaya1Recipe::from_metadata(metadata);
+            return jero_arch_ssm::estimate_variant_state_bytes(&recipe.config, n_ctx);
+        }
+        "metis16" => {
+            let recipe = jero_arch_ssm::Metis16Recipe::from_metadata(metadata);
+            return jero_arch_ssm::estimate_variant_state_bytes(&recipe.config, n_ctx);
+        }
+        "plamo2" => {
+            let recipe = jero_arch_ssm::Plamo2Recipe::from_metadata(metadata);
+            return jero_arch_ssm::estimate_variant_state_bytes(&recipe.config, n_ctx);
+        }
+        _ => {}
+    }
+
     let (attn_layers, rec_layers) = count_hybrid_schedule_layers(metadata);
     let (head_count_kv, head_dim) = infer_kv_head_geom(metadata);
     let kv_tokens =
@@ -666,6 +1167,58 @@ pub(crate) fn estimate_hybrid_raw_bytes_per_slot(
                 buffer_len: usize::MAX,
                 reason: "hybrid kv tokens overflowed usize".to_owned(),
             })?;
+
+    if matches!(arch, "kimi_linear" | "kimi_k3") {
+        let kv_lora_rank = metadata.kv_lora_rank().unwrap_or(512).max(1);
+        let qk_rope_head_dim = metadata.qk_rope_head_dim().unwrap_or(64).max(1);
+        let kv_latent_dim = kv_lora_rank.saturating_add(qk_rope_head_dim);
+        let kv_bytes_per_attn_layer = kv_latent_dim
+            .checked_mul(kv_tokens)
+            .and_then(|v| v.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "kimi MLA hybrid kv per-layer bytes overflowed usize".to_owned(),
+            })?;
+        let n_heads = metadata.head_count().max(1);
+        let k_dim = metadata.qk_nope_head_dim().unwrap_or(128).max(1);
+        let v_dim = metadata.v_head_dim().unwrap_or(128).max(1);
+        let conv_k = metadata.ssm_conv_kernel().unwrap_or(4).max(2);
+        let kda_conv_floats = n_heads
+            .saturating_mul(conv_k - 1)
+            .saturating_mul(2 * k_dim + v_dim);
+        let kda_state_floats = n_heads.saturating_mul(k_dim).saturating_mul(v_dim);
+        let state_bytes_per_kda = kda_conv_floats
+            .checked_add(kda_state_floats)
+            .and_then(|v| v.checked_mul(size_of::<f32>()))
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "kimi KDA per-layer state bytes overflowed usize".to_owned(),
+            })?;
+        let mut schedule = Vec::with_capacity(attn_layers + rec_layers);
+        for slot in 0..attn_layers {
+            schedule.push(HybridLayerKind::GqaAttention {
+                kv_layer_slot: slot,
+            });
+        }
+        for slot in 0..rec_layers {
+            schedule.push(HybridLayerKind::Mamba2Ssd {
+                recurrent_layer_slot: slot,
+            });
+        }
+        return estimate_hybrid_ssm_arena_bytes(
+            &schedule,
+            n_ctx,
+            kv_bytes_per_attn_layer,
+            state_bytes_per_kda,
+        );
+    }
+
     let kv_bytes_per_attn_layer = 2_usize
         .checked_mul(head_count_kv)
         .and_then(|v| v.checked_mul(head_dim))
@@ -894,6 +1447,8 @@ pub const fn architecture_requires_kv_cache(arch: &str) -> bool {
             | b"tinytimemixer"
             | b"ft-transformer"
             | b"tabpfn-v2"
+            | b"molmo3"
+            | b"tiny-voca"
     )
 }
 
@@ -1055,6 +1610,105 @@ fn estimate_inkling2_raw_kv_bytes(
         })
 }
 
+#[cfg(feature = "jero-arch-whisper")]
+pub(crate) fn estimate_audio_recipe_raw_bytes(
+    metadata: &ModelMetadata,
+    n_ctx: usize,
+) -> Option<Result<usize, K3Error>> {
+    let arch = metadata.architecture();
+    let res = match arch {
+        "qwen3tts" => jero_arch_whisper::Qwen3TtsRecipe::from_metadata(metadata)
+            .and_then(|r| r.kv_geometry(n_ctx))
+            .and_then(|g| g.required_f32_len())
+            .and_then(|elems| {
+                elems
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| K3Error::TensorBoundsError {
+                        tensor_name: "kv_cache".to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: usize::MAX,
+                        reason: "qwen3tts kv bytes overflowed usize".to_owned(),
+                    })
+            }),
+        "pockettts" => jero_arch_whisper::PocketTtsRecipe::from_metadata(metadata)
+            .and_then(|r| r.kv_geometry(n_ctx))
+            .and_then(|g| g.required_f32_len())
+            .and_then(|elems| {
+                elems
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| K3Error::TensorBoundsError {
+                        tensor_name: "kv_cache".to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: usize::MAX,
+                        reason: "pockettts kv bytes overflowed usize".to_owned(),
+                    })
+            }),
+        "moshi" => jero_arch_whisper::MoshiRecipe::from_metadata(metadata).and_then(|r| {
+            let temp = r.temporal_kv_geometry(n_ctx)?.required_f32_len()?;
+            let depth = r.depth_kv_geometry()?.required_f32_len()?;
+            temp.checked_add(depth)
+                .and_then(|elems| elems.checked_mul(size_of::<f32>()))
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: "kv_cache".to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: usize::MAX,
+                    reason: "moshi temporal+depth kv bytes overflowed usize".to_owned(),
+                })
+        }),
+        "zonos3" => jero_arch_whisper::Zonos3Recipe::from_metadata(metadata)
+            .and_then(|r| r.kv_geometry(n_ctx))
+            .and_then(|g| g.required_f32_len())
+            .and_then(|elems| {
+                elems
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| K3Error::TensorBoundsError {
+                        tensor_name: "kv_cache".to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: usize::MAX,
+                        reason: "zonos3 kv bytes overflowed usize".to_owned(),
+                    })
+            }),
+        "cohere_asr_v2" => jero_arch_whisper::CohereAsrV2Recipe::from_metadata(metadata)
+            .and_then(|r| r.kv_geometry(n_ctx))
+            .and_then(|g| g.required_f32_len())
+            .and_then(|elems| {
+                elems
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| K3Error::TensorBoundsError {
+                        tensor_name: "kv_cache".to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: usize::MAX,
+                        reason: "cohere_asr_v2 kv bytes overflowed usize".to_owned(),
+                    })
+            }),
+        "clef" | "clef_omni" => jero_arch_whisper::ClefRecipe::from_metadata(metadata)
+            .and_then(|r| r.kv_geometry(n_ctx))
+            .and_then(|g| g.required_f32_len())
+            .and_then(|elems| {
+                elems
+                    .checked_mul(size_of::<f32>())
+                    .ok_or_else(|| K3Error::TensorBoundsError {
+                        tensor_name: "kv_cache".to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: usize::MAX,
+                        reason: "clef kv bytes overflowed usize".to_owned(),
+                    })
+            }),
+        _ => return None,
+    };
+    Some(res)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "dispatches raw single-slot KV/state sizing across looped, MLA, hybrid, Gemma, audio, and dense architectures"
+)]
 fn estimate_raw_kv_bytes_for_slots(
     metadata: &ModelMetadata,
     n_ctx: usize,
@@ -1074,14 +1728,91 @@ fn estimate_raw_kv_bytes_for_slots(
         });
     }
 
+    if metadata.architecture() == "dory2" {
+        let single_slot_dory2_bytes = estimate_dory2_kv_cache_bytes(metadata, n_ctx, None, None)?;
+        return single_slot_dory2_bytes.checked_mul(slots).ok_or_else(|| {
+            K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "dory2 multi-slot kv+gdp bytes calculation overflowed usize".to_owned(),
+            }
+        });
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    if metadata.architecture() == "ricursive" {
+        let recipe = jero_arch_dory::RicursiveRecipe::from_metadata(metadata)?;
+        let single_slot_bytes = recipe
+            .kv_geometry(n_ctx)?
+            .required_f32_len()?
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "ricursive kv bytes overflowed usize".to_owned(),
+            })?;
+        return single_slot_bytes
+            .checked_mul(slots)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "ricursive multi-slot kv bytes overflowed usize".to_owned(),
+            });
+    }
+
+    #[cfg(feature = "jero-arch-dory")]
+    if metadata.architecture() == "domynedge" {
+        let recipe = jero_arch_dory::DomynEdgeRecipe::from_metadata(metadata)?;
+        let single_slot_bytes = recipe
+            .kv_geometry(n_ctx)?
+            .required_f32_len()?
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "domynedge kv bytes overflowed usize".to_owned(),
+            })?;
+        return single_slot_bytes
+            .checked_mul(slots)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "domynedge multi-slot kv bytes overflowed usize".to_owned(),
+            });
+    }
+
     #[cfg(feature = "jero-arch-dory")]
     if matches!(metadata.architecture(), "inkling2" | "inkling2_loop") {
         return estimate_inkling2_raw_kv_bytes(metadata, n_ctx, slots);
     }
 
+    #[cfg(feature = "jero-arch-whisper")]
+    if let Some(res) = estimate_audio_recipe_raw_bytes(metadata, n_ctx) {
+        let single_slot = res?;
+        return single_slot
+            .checked_mul(slots)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_cache".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "audio multi-slot kv bytes overflowed usize".to_owned(),
+            });
+    }
+
     if matches!(
         metadata.architecture(),
-        "gemma2" | "gemma3" | "gemma4" | "functiongemma"
+        "gemma2" | "gemma3" | "gemma3n" | "gemma4" | "functiongemma"
     ) {
         return estimate_gemma_raw_kv_bytes(metadata, blocks_per_slot, slots);
     }
@@ -1316,6 +2047,8 @@ fn estimate_tensor_repack_bytes(quant: QuantType, padded_elems: usize) -> usize 
         | QuantType::BF16
         | QuantType::Q8_1
         | QuantType::MXFP4
+        | QuantType::NVFP4
+        | QuantType::MXFP8
         | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
         | QuantType::IQ2_S
@@ -1344,6 +2077,7 @@ fn estimate_repack_and_scratch_bytes(
         let name = tensor.name();
         if name.contains("token_embd")
             || name.contains("position_embd")
+            || is_gemma3n_ple_tensor_name(name)
             || name.ends_with("norm.weight")
         {
             continue;
@@ -2833,5 +3567,216 @@ mod tests {
             },
         );
         assert_eq!(leaf_tighter, Some(600));
+    }
+
+    #[test]
+    fn test_m13_nvfp4_mxfp8_zero_copy_no_repack() {
+        assert_eq!(estimate_tensor_repack_bytes(QuantType::NVFP4, 256 * 256), 0);
+        assert_eq!(estimate_tensor_repack_bytes(QuantType::MXFP8, 256 * 256), 0);
+    }
+
+    #[test]
+    fn test_m11_dory2_hybrid_kv_and_gdp_sizing() {
+        use jero_core::GgufValue;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        let kvs = [
+            ("dory2.block_count", GgufValue::Uint32(4)),
+            ("dory2.input_layer_count", GgufValue::Uint32(1)),
+            ("dory2.recurrent_layer_count", GgufValue::Uint32(2)),
+            ("dory2.output_layer_count", GgufValue::Uint32(1)),
+            ("dory2.num_loops", GgufValue::Uint32(2)),
+            (
+                "dory2.recurrent_kv_cache_mode",
+                GgufValue::String("per_loop"),
+            ),
+            ("dory2.layer_pattern", GgufValue::String("MM**")),
+            ("dory2.embedding_length", GgufValue::Uint32(64)),
+            ("dory2.feed_forward_length", GgufValue::Uint32(128)),
+            ("dory2.attention.head_count", GgufValue::Uint32(4)),
+            ("dory2.attention.head_count_kv", GgufValue::Uint32(2)),
+            ("dory2.attention.key_length", GgufValue::Uint32(16)),
+            ("dory2.attention.value_length", GgufValue::Uint32(16)),
+            ("dory2.ssm.conv_kernel", GgufValue::Uint32(4)),
+            ("dory2.ssm.inner_size", GgufValue::Uint32(64)),
+            ("dory2.ssm.state_size", GgufValue::Uint32(8)),
+            ("dory2.ssm.time_step_rank", GgufValue::Uint32(8)),
+            ("dory2.ssm.group_count", GgufValue::Uint32(2)),
+            ("dory2.ssm.householder_count", GgufValue::Uint32(2)),
+            ("dory2.loop_conditioning.hidden_size", GgufValue::Uint32(16)),
+            ("dory2.loop_adapter_rank", GgufValue::Uint32(16)),
+            ("dory2.context_length", GgufValue::Uint32(256)),
+        ];
+        let bytes = create_synthetic_gguf_v3_with_kvs("dory2", 32, &kvs, &[]);
+        let gguf = GgufFile::parse(&bytes).expect("parse dory2 gguf");
+        let meta = gguf.metadata();
+
+        // Metadata-level sizing uses canonical defaults + overrides cleanly.
+        let per_k1 = estimate_dory2_kv_cache_bytes(meta, 64, Some(1), Some("per_loop")).unwrap();
+        let per_k2 = estimate_dory2_kv_cache_bytes(meta, 64, Some(2), Some("per_loop")).unwrap();
+        let per_k4 = estimate_dory2_kv_cache_bytes(meta, 64, Some(4), Some("per_loop")).unwrap();
+        let last_k1 = estimate_dory2_kv_cache_bytes(meta, 64, Some(1), Some("last_loop")).unwrap();
+        let last_k2 = estimate_dory2_kv_cache_bytes(meta, 64, Some(2), Some("last_loop")).unwrap();
+        let last_k4 = estimate_dory2_kv_cache_bytes(meta, 64, Some(4), Some("last_loop")).unwrap();
+
+        assert_eq!(last_k1, per_k1);
+        assert!(per_k2 > per_k1 && per_k4 > per_k2);
+        // GDP recurrent state remains isolated per virtual 'M' pass even under last_loop!
+        assert!(last_k2 > last_k1 && last_k4 > last_k2);
+        // last_loop shares recurrent '*' attention KV slots, so last_k4 <= per_k4.
+        assert!(last_k4 <= per_k4);
+
+        // Reject invalid loop override and invalid mode override.
+        assert!(estimate_dory2_kv_cache_bytes(meta, 64, Some(0), None).is_err());
+        assert!(estimate_dory2_kv_cache_bytes(meta, 64, Some(5), None).is_err());
+        assert!(estimate_dory2_kv_cache_bytes(meta, 64, Some(2), Some("bogus")).is_err());
+
+        #[cfg(feature = "jero-arch-dory")]
+        {
+            let g_per_k2 =
+                estimate_dory2_kv_cache_bytes_from_gguf(&gguf, 64, Some(2), Some("per_loop"))
+                    .unwrap();
+            let g_last_k2 =
+                estimate_dory2_kv_cache_bytes_from_gguf(&gguf, 64, Some(2), Some("last_loop"))
+                    .unwrap();
+            let g_last_k1 =
+                estimate_dory2_kv_cache_bytes_from_gguf(&gguf, 64, Some(1), Some("last_loop"))
+                    .unwrap();
+            // Layer pattern "MM**" has recurrent '*' at layer 2 -> per_loop > last_loop.
+            assert!(g_per_k2 > g_last_k2);
+            // Layer pattern "MM**" has recurrent 'M' at layer 1 -> GDP state grows even in last_loop.
+            assert!(g_last_k2 > g_last_k1);
+        }
+    }
+
+    #[test]
+    fn test_m13_zero_kv_and_hybrid_arena_sizing() {
+        use jero_core::GgufValue;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        for arch in ["molmo3", "tiny-voca"] {
+            assert!(!architecture_requires_kv_cache(arch));
+            let bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &[], &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse zero-kv gguf");
+            assert_eq!(
+                estimate_kv_cache_bytes(gguf.metadata(), 32, true).unwrap(),
+                0
+            );
+            assert_eq!(
+                calculate_footprint(gguf.metadata(), 32).unwrap().kv_bytes,
+                0
+            );
+        }
+
+        for arch in [
+            "falcon-h1",
+            "zaya1",
+            "metis16",
+            "plamo2",
+            "qwen3next",
+            "kimi_linear",
+            "kimi_k3",
+            "bailingmoe3",
+        ] {
+            assert!(is_hybrid_ssm_arch(arch), "{arch} must be hybrid");
+            let mut kvs = vec![
+                (format!("{arch}.block_count"), GgufValue::Uint32(4)),
+                (format!("{arch}.embedding_length"), GgufValue::Uint32(64)),
+                (format!("{arch}.attention.head_count"), GgufValue::Uint32(4)),
+                (
+                    format!("{arch}.attention.head_count_kv"),
+                    GgufValue::Uint32(2),
+                ),
+                (
+                    format!("{arch}.attention.key_length"),
+                    GgufValue::Uint32(16),
+                ),
+                (format!("{arch}.context_length"), GgufValue::Uint32(128)),
+            ];
+            if arch == "falcon-h1" {
+                kvs.push((format!("{arch}.ssm.inner_size"), GgufValue::Uint32(128)));
+                kvs.push((format!("{arch}.ssm.state_size"), GgufValue::Uint32(16)));
+                kvs.push((format!("{arch}.ssm.time_step_rank"), GgufValue::Uint32(4)));
+                kvs.push((format!("{arch}.ssm.group_count"), GgufValue::Uint32(2)));
+            }
+            let kv_refs: Vec<(&str, GgufValue<'_>)> =
+                kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &kv_refs, &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse hybrid gguf");
+            let kv_bytes = estimate_kv_cache_bytes(gguf.metadata(), 32, true)
+                .unwrap_or_else(|e| panic!("{arch} sizing failed: {e}"));
+            assert!(kv_bytes > 0, "{arch} arena must be > 0 bytes");
+        }
+    }
+
+    #[test]
+    fn test_m13_gemma3n_ple_and_audio_arena_sizing() {
+        use jero_core::GgufValue;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        assert!(is_gemma3n_ple_tensor_name("per_layer_token_embd.weight"));
+        assert!(is_gemma3n_ple_tensor_name(
+            "model.embed_tokens_per_layer.weight"
+        ));
+        assert!(is_gemma3n_ple_tensor_name("per_layer_embed_tokens.weight"));
+        let g3n_bytes = create_synthetic_gguf_v3_with_kvs(
+            "gemma3n",
+            32,
+            &[
+                ("gemma3n.block_count", GgufValue::Uint32(2)),
+                ("gemma3n.embedding_length", GgufValue::Uint32(32)),
+                ("gemma3n.attention.head_count", GgufValue::Uint32(2)),
+                ("gemma3n.attention.head_count_kv", GgufValue::Uint32(1)),
+                ("gemma3n.attention.key_length", GgufValue::Uint32(16)),
+                ("gemma3n.context_length", GgufValue::Uint32(64)),
+            ],
+            &[(
+                "per_layer_token_embd.weight",
+                QuantType::Q4_0,
+                &[32_usize, 16][..],
+            )],
+        );
+        let g3n_gguf = GgufFile::parse(&g3n_bytes).expect("parse gemma3n gguf");
+        assert_eq!(
+            calculate_footprint(g3n_gguf.metadata(), 32)
+                .expect("gemma3n fp")
+                .repack_arena_bytes,
+            0
+        );
+        let insp = MockMemoryInspector::new(16 * 1024 * 1024, 1024);
+        assert!(
+            check_demand_paged_admission_for_weight_bytes(
+                g3n_gguf.metadata(),
+                1024 * 1024 * 1024,
+                32,
+                &insp
+            )
+            .is_ok()
+        );
+
+        #[cfg(feature = "jero-arch-whisper")]
+        for arch in [
+            "qwen3tts",
+            "pockettts",
+            "moshi",
+            "zonos3",
+            "cohere_asr_v2",
+            "clef",
+            "clef_omni",
+        ] {
+            let kvs = [
+                (format!("{arch}.block_count"), GgufValue::Uint32(2)),
+                (format!("{arch}.embedding_length"), GgufValue::Uint32(32)),
+                (format!("{arch}.attention.head_count"), GgufValue::Uint32(2)),
+                (format!("{arch}.context_length"), GgufValue::Uint32(64)),
+            ];
+            let kv_refs: Vec<(&str, GgufValue<'_>)> =
+                kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &kv_refs, &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse audio gguf");
+            let kv_bytes = estimate_kv_cache_bytes(gguf.metadata(), 16, true)
+                .unwrap_or_else(|e| panic!("{arch} audio arena sizing failed: {e}"));
+            assert!(kv_bytes > 0, "{arch} audio arena must be > 0 bytes");
+        }
     }
 }

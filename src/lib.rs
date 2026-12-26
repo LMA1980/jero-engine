@@ -14,6 +14,7 @@ pub mod capability;
 pub mod certification;
 pub mod chat_template;
 pub mod distributed;
+pub mod draft_heads;
 pub mod engine;
 #[cfg(feature = "jero-kernels-rvv")]
 pub mod forward;
@@ -64,8 +65,9 @@ pub use apple_silicon::{
     resolve_apple_cluster_threads,
 };
 pub use capability::{
-    GgufHyperparams, RecipeRegistry, verify_container_capabilities, verify_metadata_capabilities,
-    verify_model_capabilities, verify_safetensors_capabilities,
+    GgufHyperparams, RecipeRegistry, apply_dory_runtime_overrides_gguf,
+    instantiate_recipe_from_gguf_with_tuning, is_dory_family, verify_container_capabilities,
+    verify_metadata_capabilities, verify_model_capabilities, verify_safetensors_capabilities,
 };
 pub use certification::{
     DEFAULT_PARITY_TOP_K, ParityDumpReport, TopKLogitEntry, cosine_similarity_f64,
@@ -83,6 +85,11 @@ pub use chat_template::{
 pub use distributed::{
     DistributedConfig, DistributedCoordinator, LayerRange, PipelineStageExecutor, RpcServerConfig,
     StageOutput, run_distributed, run_rpc_server,
+};
+pub use draft_heads::{
+    DEFAULT_MAX_DRAFT_HEAD_LOCKED_BYTES, DraftHeadAdmissionReport, DraftHeadConfig, DraftProposal,
+    DraftVerificationOutcome, MAX_DRAFT_LOOKAHEAD, MIN_DRAFT_LOOKAHEAD, RamLockedDraftHead,
+    StandaloneDraftHeadKind, evaluate_draft_head_memlock_admission,
 };
 pub use engine::{
     CalibratedGuardrailScore, EnginePhase, EvaluationSummary, FsmDecisionConstraint,
@@ -110,10 +117,10 @@ pub use memory::{
     check_demand_paged_admission_with_slots, check_memory_admission,
     check_memory_admission_for_weight_bytes, check_memory_admission_with,
     check_memory_admission_with_slots, effective_cgroup_v2_available_bytes_with,
-    estimate_dory_kv_cache_bytes, estimate_footprint, estimate_hybrid_kv_cache_bytes,
-    estimate_hybrid_ssm_arena_bytes, estimate_kv_cache_bytes, estimate_mla_kv_cache_bytes,
-    gemma_layer_kv_policies, parse_cgroup_memory_max, parse_cgroup_reclaimable_file_bytes,
-    parse_cgroup_v2_rel_path, system_page_size,
+    estimate_dory_kv_cache_bytes, estimate_dory2_kv_cache_bytes, estimate_footprint,
+    estimate_hybrid_kv_cache_bytes, estimate_hybrid_ssm_arena_bytes, estimate_kv_cache_bytes,
+    estimate_mla_kv_cache_bytes, gemma_layer_kv_policies, parse_cgroup_memory_max,
+    parse_cgroup_reclaimable_file_bytes, parse_cgroup_v2_rel_path, system_page_size,
 };
 #[cfg(feature = "jero-arch-ssm")]
 pub use ssm as arch_ssm;
@@ -127,8 +134,9 @@ pub use standalone::{StandaloneConfig, StandaloneTokenizer, run_standalone};
 #[cfg(feature = "jero-kernels-rvv")]
 pub use weights::repack_tensor_parallel;
 pub use weights::{
-    LockedModelWeights, ModelContainerFormat, ModelView, ParsedModelContainer, RepackSummary,
-    RepackedTensorEntry, RepackedTensorStore, ShardedLockedModelWeights,
+    LockedModelWeights, ModelContainerFormat, ModelView, MoeExpertPrefetchSpan,
+    ParsedModelContainer, RepackSummary, RepackedTensorEntry, RepackedTensorStore,
+    ShardedContainerWeights, ShardedLockedModelWeights, SplitGgufLockedModelWeights,
 };
 
 #[cfg(feature = "jero-arch-audio")]

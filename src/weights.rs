@@ -475,6 +475,24 @@ impl<'a> ModelView<'a> {
     pub fn reclaim_streaming_tail_pages(&self) -> usize {
         self.weights.reclaim_streaming_tail_pages()
     }
+
+    /// Issues router-guided `MADV_WILLNEED` hints for active `MoE` expert byte spans.
+    #[must_use]
+    pub fn prefetch_moe_expert_spans(&self, spans: &[MoeExpertPrefetchSpan]) -> usize {
+        self.weights.prefetch_moe_expert_spans(spans)
+    }
+
+    /// Returns the number of `MoE` prefetch hint batches issued on this mapping.
+    #[must_use]
+    pub fn moe_prefetch_calls(&self) -> usize {
+        self.weights.moe_prefetch_calls()
+    }
+
+    /// Returns the cumulative page-aligned bytes hinted via `MADV_WILLNEED` for `MoE` experts.
+    #[must_use]
+    pub fn moe_prefetched_bytes(&self) -> usize {
+        self.weights.moe_prefetched_bytes()
+    }
 }
 
 impl ModelWeights for ModelView<'_> {
@@ -518,6 +536,7 @@ fn classify_tensor_access(desc: &TensorDescriptor) -> TensorAccessKind {
         || name.contains("token_embd")
         || name.contains("embed_tokens")
         || name.contains("ple_embd")
+        || crate::memory::is_gemma3n_ple_tensor_name(name)
         || name.contains("position_embd")
     {
         return TensorAccessKind::SparseRandom;
@@ -758,6 +777,25 @@ fn advise_range_access(ptr: *mut u8, start: usize, len: usize, random: bool) {
 }
 
 #[cfg(not(miri))]
+fn advise_willneed(ptr: *mut u8, start: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    // SAFETY: Caller guarantees `[ptr + start .. ptr + start + len]` is within the live mmap range.
+    unsafe {
+        let target = ptr.add(start).cast::<libc::c_void>();
+        #[cfg(target_os = "linux")]
+        {
+            libc::madvise(target, len, libc::MADV_WILLNEED);
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
+        {
+            libc::posix_madvise(target, len, libc::POSIX_MADV_WILLNEED);
+        }
+    }
+}
+
+#[cfg(not(miri))]
 fn apply_initial_paging_hints(ptr: *mut u8, file_len: usize, plan: &MmapPagingPlan) {
     #[cfg(target_os = "linux")]
     if plan.is_oversized {
@@ -808,6 +846,43 @@ fn drop_clean_pages(file: &File, ptr: *mut u8, start: usize, len: usize) {
     }
 }
 
+/// Page-aligned router-guided `MoE` expert byte span for `MADV_WILLNEED` prefetch hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoeExpertPrefetchSpan {
+    /// Owning packed expert tensor name (e.g. `"blk.0.ffn_gate_exps.weight"`).
+    pub tensor_name: String,
+    /// Starting byte offset relative to the start of `tensor_name`.
+    pub offset_in_tensor: usize,
+    /// Exact byte length of the active expert slice.
+    pub byte_len: usize,
+}
+
+impl MoeExpertPrefetchSpan {
+    /// Constructs a new router-guided prefetch span descriptor.
+    #[must_use]
+    pub fn new(tensor_name: impl Into<String>, offset_in_tensor: usize, byte_len: usize) -> Self {
+        Self {
+            tensor_name: tensor_name.into(),
+            offset_in_tensor,
+            byte_len,
+        }
+    }
+
+    /// Converts a zero-copy [`jero_arch_qwen::ActiveExpertByteSpan`] for `tensor_name`.
+    #[cfg(feature = "jero-arch-qwen")]
+    #[must_use]
+    pub fn from_active_expert_span(
+        tensor_name: impl Into<String>,
+        span: &jero_arch_qwen::ActiveExpertByteSpan,
+    ) -> Self {
+        Self {
+            tensor_name: tensor_name.into(),
+            offset_in_tensor: span.byte_offset,
+            byte_len: span.byte_len,
+        }
+    }
+}
+
 /// Locked in-memory resident model weights backed by a read-only `mmap` mapping
 /// with an active shared file lock (`flock(LOCK_SH)`).
 #[derive(Debug)]
@@ -820,6 +895,8 @@ pub struct LockedModelWeights {
     paging_plan: MmapPagingPlan,
     sweep_counter: AtomicUsize,
     tail_reclaim_count: AtomicUsize,
+    moe_prefetch_calls: AtomicUsize,
+    moe_prefetched_bytes: AtomicUsize,
     format: ModelContainerFormat,
     metadata: ModelMetadata,
     tensor_index: BTreeMap<String, usize>,
@@ -1215,6 +1292,8 @@ fn open_from_file_inner<I: MemoryInspector>(
             paging_plan,
             sweep_counter: AtomicUsize::new(0),
             tail_reclaim_count: AtomicUsize::new(0),
+            moe_prefetch_calls: AtomicUsize::new(0),
+            moe_prefetched_bytes: AtomicUsize::new(0),
             format,
             metadata,
             tensor_index,
@@ -1652,6 +1731,79 @@ impl LockedModelWeights {
         self.tail_reclaim_count.load(Ordering::Acquire)
     }
 
+    /// Returns the number of router-guided `MoE` expert prefetch calls issued on this mapping.
+    #[must_use]
+    pub fn moe_prefetch_calls(&self) -> usize {
+        self.moe_prefetch_calls.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative page-aligned bytes hinted via `MADV_WILLNEED` for `MoE` experts.
+    #[must_use]
+    pub fn moe_prefetched_bytes(&self) -> usize {
+        self.moe_prefetched_bytes.load(Ordering::Acquire)
+    }
+
+    /// Looks up the parsed [`TensorDescriptor`] for `name`, if present.
+    #[must_use]
+    pub fn tensor_metadata(&self, name: &str) -> Option<&TensorDescriptor> {
+        let idx = self.tensor_index.get(name).copied()?;
+        self.metadata.tensors().get(idx)
+    }
+
+    /// Issues page-aligned `MADV_WILLNEED` hints for router-selected `MoE` expert byte spans
+    /// inside this mapping, returning total page-aligned bytes hinted.
+    ///
+    /// Out-of-bounds or zero-length spans are safely skipped. Under `Miri`, updates prefetch
+    /// telemetry counters without executing raw OS `madvise` syscalls.
+    #[must_use]
+    pub fn prefetch_moe_expert_spans(&self, spans: &[MoeExpertPrefetchSpan]) -> usize {
+        let page_size = system_page_size();
+        if spans.is_empty() || self.len == 0 || page_size == 0 {
+            return 0;
+        }
+        let mut raw_ranges: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for span in spans {
+            if span.byte_len == 0 {
+                continue;
+            }
+            let Some(desc) = self.tensor_metadata(&span.tensor_name) else {
+                continue;
+            };
+            let Some(rel_end) = span.offset_in_tensor.checked_add(span.byte_len) else {
+                continue;
+            };
+            if rel_end > desc.byte_len() {
+                continue;
+            }
+            let Some(abs_start) = desc.absolute_offset().checked_add(span.offset_in_tensor) else {
+                continue;
+            };
+            let abs_end = abs_start.saturating_add(span.byte_len).min(self.len);
+            if abs_start >= abs_end {
+                continue;
+            }
+            let aligned_start = align_down_page(abs_start, page_size);
+            let aligned_end = align_up_page(abs_end, page_size).min(self.len);
+            if aligned_end > aligned_start {
+                raw_ranges.push((aligned_start, aligned_end - aligned_start));
+            }
+        }
+        if raw_ranges.is_empty() {
+            return 0;
+        }
+        let merged = coalesce_ranges(raw_ranges);
+        let mut total_hinted = 0_usize;
+        for (start, len) in merged {
+            #[cfg(not(miri))]
+            advise_willneed(self.ptr, start, len);
+            total_hinted = total_hinted.saturating_add(len);
+        }
+        self.moe_prefetch_calls.fetch_add(1, Ordering::AcqRel);
+        self.moe_prefetched_bytes
+            .fetch_add(total_hinted, Ordering::AcqRel);
+        total_hinted
+    }
+
     /// Advises the OS kernel to drop clean streaming tail pages beyond the hot working-set budget.
     ///
     /// Returns the total byte length of page-aligned spans advised for reclamation (`0` when locked,
@@ -1938,6 +2090,8 @@ pub fn repack_tensor_parallel(
         | QuantType::BF16
         | QuantType::Q8_1
         | QuantType::MXFP4
+        | QuantType::NVFP4
+        | QuantType::MXFP8
         | QuantType::IQ2_XXS
         | QuantType::IQ2_XS
         | QuantType::IQ2_S
@@ -3119,12 +3273,335 @@ mod tests {
 }
 
 /// Multi-shard `SafeTensors` weight pool backed by [`jero_core::ShardedSafeTensorsIndex`] and
-/// individual [`LockedModelWeights`] shard mappings holding `flock(LOCK_SH)` + optional `mlock` (`#302`).
+/// individual `MAP_SHARED` [`LockedModelWeights`] shard mappings holding `flock(LOCK_SH)` and
+/// consistent container-wide `RLIMIT_MEMLOCK` / arena-only admission (`#302`, `#381`).
 #[derive(Debug)]
 pub struct ShardedLockedModelWeights {
     index: jero_core::ShardedSafeTensorsIndex,
     shards: BTreeMap<String, LockedModelWeights>,
     total_weight_bytes: usize,
+    architecture: String,
+    moe_prefetch_calls: AtomicUsize,
+    moe_prefetched_bytes: AtomicUsize,
+}
+
+fn open_shard_raw_mmap(
+    path: &Path,
+    label: &str,
+) -> Result<
+    (
+        File,
+        *mut u8,
+        usize,
+        bool,
+        ModelContainerFormat,
+        ModelMetadata,
+    ),
+    K3Error,
+> {
+    let file = File::open(path).map_err(|err| K3Error::CapabilityMismatch {
+        architecture: "unknown".to_owned(),
+        reason: format!("failed to open shard file '{label}': {err}"),
+    })?;
+    let fd = file.as_raw_fd();
+    // SAFETY: Non-blocking shared advisory lock on valid open shard descriptor (ADR-040).
+    let flock_res = unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) };
+    if flock_res != 0 {
+        let last_err = std::io::Error::last_os_error();
+        let raw_code = last_err.raw_os_error().unwrap_or(0);
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "unknown".to_owned(),
+            reason: format!(
+                "shard file '{label}' is locked exclusively by another process (flock error: {last_err} [errno: {raw_code}])"
+            ),
+        });
+    }
+    let meta_fs = file.metadata().map_err(|err| {
+        // SAFETY: Releasing shared lock acquired above.
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        K3Error::TensorBoundsError {
+            tensor_name: "header".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: format!("failed to read shard metadata '{label}': {err}"),
+        }
+    })?;
+    let file_len = usize::try_from(meta_fs.len()).map_err(|_| {
+        // SAFETY: Releasing shared lock acquired above.
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        K3Error::TensorBoundsError {
+            tensor_name: "header".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: usize::MAX,
+            reason: format!("shard file '{label}' length exceeds usize"),
+        }
+    })?;
+    if file_len == 0 {
+        // SAFETY: Releasing shared lock acquired above.
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        return Err(K3Error::TensorBoundsError {
+            tensor_name: "header".to_owned(),
+            offset: 0,
+            byte_len: 0,
+            buffer_len: 0,
+            reason: format!("shard file '{label}' is empty (0 bytes)"),
+        });
+    }
+    let mut is_shared_mmap = true;
+    // SAFETY: Mapping non-empty valid fd read-only with MAP_SHARED.
+    let mut raw_void = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            file_len,
+            libc::PROT_READ,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if raw_void == libc::MAP_FAILED {
+        is_shared_mmap = false;
+        // SAFETY: Fallback read-only MAP_PRIVATE mapping on non-empty valid fd.
+        raw_void = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                file_len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                fd,
+                0,
+            )
+        };
+    }
+    if raw_void == libc::MAP_FAILED {
+        // SAFETY: Releasing shared lock after mmap failure.
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        let len_u64 = u64::try_from(file_len).unwrap_or(u64::MAX);
+        return Err(K3Error::InsufficientLockableMemory {
+            required_bytes: len_u64,
+            weight_bytes: len_u64,
+            kv_bytes: 0,
+            available_bytes: 0,
+            rlimit_memlock_bytes: 0,
+        });
+    }
+    let raw_ptr = raw_void.cast::<u8>();
+    // SAFETY: raw_ptr is valid for reads up to file_len.
+    let slice = unsafe { std::slice::from_raw_parts(raw_ptr, file_len) };
+    let container = match ParsedModelContainer::parse(slice) {
+        Ok(c) => c,
+        Err(err) => {
+            // SAFETY: Unmapping and releasing flock on container parse error.
+            unsafe {
+                libc::munmap(raw_void, file_len);
+                libc::flock(fd, libc::LOCK_UN);
+            }
+            return Err(err);
+        }
+    };
+    let format = container.format();
+    let metadata = container.metadata().clone();
+    Ok((file, raw_ptr, file_len, is_shared_mmap, format, metadata))
+}
+
+struct PendingShard {
+    name: String,
+    file: File,
+    ptr: *mut u8,
+    len: usize,
+    is_shared_mmap: bool,
+    format: ModelContainerFormat,
+    metadata: ModelMetadata,
+}
+
+impl Drop for PendingShard {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            let fd = self.file.as_raw_fd();
+            // SAFETY: Cleaning up un-promoted shard mapping and flock.
+            unsafe {
+                libc::munmap(self.ptr.cast::<libc::c_void>(), self.len);
+                libc::flock(fd, libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "evaluates container-wide admission once and promotes all mmap shards atomically"
+)]
+fn finalize_shards<I: MemoryInspector>(
+    pending: Vec<PendingShard>,
+    merged_metadata: &ModelMetadata,
+    n_ctx: usize,
+    inspector: &I,
+    residency_mode: MemoryResidencyMode,
+    memlock_ceiling_override: Option<u64>,
+) -> Result<(Vec<(String, LockedModelWeights)>, bool), K3Error> {
+    let effective_ceiling = memlock_ceiling_override.map_or(DEFAULT_LIMIT_MEMLOCK_BYTES, |c| {
+        c.min(DEFAULT_LIMIT_MEMLOCK_BYTES)
+    });
+    let total_file_bytes: u64 = pending.iter().fold(0_u64, |acc, s| {
+        acc.saturating_add(u64::try_from(s.len).unwrap_or(u64::MAX))
+    });
+    let (should_lock, footprint) = match residency_mode {
+        MemoryResidencyMode::StrictMlock => {
+            let fp = crate::memory::check_memory_admission_for_weight_bytes(
+                merged_metadata,
+                usize::try_from(total_file_bytes).unwrap_or(usize::MAX),
+                n_ctx,
+                inspector,
+            )?;
+            if fp.total_required_bytes > effective_ceiling || total_file_bytes > effective_ceiling {
+                return Err(K3Error::InsufficientLockableMemory {
+                    required_bytes: fp.total_required_bytes.max(total_file_bytes),
+                    weight_bytes: fp.weight_bytes,
+                    kv_bytes: fp.kv_bytes,
+                    available_bytes: inspector.available_memory_bytes().unwrap_or(0),
+                    rlimit_memlock_bytes: effective_ceiling,
+                });
+            }
+            (true, fp)
+        }
+        MemoryResidencyMode::ForceMmap => {
+            let fp = crate::memory::check_demand_paged_admission_for_weight_bytes(
+                merged_metadata,
+                usize::try_from(total_file_bytes).unwrap_or(usize::MAX),
+                n_ctx,
+                inspector,
+            )?;
+            (false, fp)
+        }
+        MemoryResidencyMode::AutoMmap => {
+            match crate::memory::check_memory_admission_for_weight_bytes(
+                merged_metadata,
+                usize::try_from(total_file_bytes).unwrap_or(usize::MAX),
+                n_ctx,
+                inspector,
+            ) {
+                Ok(fp)
+                    if fp.total_required_bytes <= effective_ceiling
+                        && total_file_bytes <= effective_ceiling =>
+                {
+                    (true, fp)
+                }
+                Ok(_) | Err(K3Error::InsufficientLockableMemory { .. }) => {
+                    let fp = crate::memory::check_demand_paged_admission_for_weight_bytes(
+                        merged_metadata,
+                        usize::try_from(total_file_bytes).unwrap_or(usize::MAX),
+                        n_ctx,
+                        inspector,
+                    )?;
+                    (false, fp)
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+
+    let available_bytes = inspector.available_memory_bytes().unwrap_or(0);
+    let anon_reserve_bytes = footprint
+        .kv_bytes
+        .saturating_add(footprint.prefill_scratch_bytes as u64);
+    let mut out = Vec::with_capacity(pending.len());
+    for mut shard in pending {
+        let is_locked = if should_lock {
+            #[cfg(all(target_os = "linux", not(miri)))]
+            // SAFETY: Valid mapped shard range.
+            unsafe {
+                libc::madvise(
+                    shard.ptr.cast::<libc::c_void>(),
+                    shard.len,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+            #[cfg(not(miri))]
+            // SAFETY: Valid mapped shard range.
+            let mlock_res = unsafe { libc::mlock(shard.ptr.cast::<libc::c_void>(), shard.len) };
+            #[cfg(miri)]
+            let mlock_res = 0;
+            if mlock_res != 0 {
+                if residency_mode == MemoryResidencyMode::AutoMmap {
+                    false
+                } else {
+                    return Err(K3Error::InsufficientLockableMemory {
+                        required_bytes: footprint.total_required_bytes,
+                        weight_bytes: footprint.weight_bytes,
+                        kv_bytes: footprint.kv_bytes,
+                        available_bytes,
+                        rlimit_memlock_bytes: inspector.rlimit_memlock_bytes().unwrap_or(0),
+                    });
+                }
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+
+        let paging_plan = MmapPagingPlan::compute(
+            &shard.metadata,
+            shard.len,
+            system_page_size(),
+            available_bytes,
+            anon_reserve_bytes,
+            is_locked,
+        );
+        #[cfg(not(miri))]
+        if !is_locked {
+            apply_initial_paging_hints(shard.ptr, shard.len, &paging_plan);
+        }
+        let mut tensor_index = BTreeMap::new();
+        for (i, desc) in shard.metadata.tensors().iter().enumerate() {
+            tensor_index.insert(desc.name().to_owned(), i);
+        }
+        let repack_store = RepackedTensorStore::new(shard.metadata.tensors().len(), false, Some(0));
+        // Transfer ownership out of PendingShard safely by cloning File via dup (or ptr::read).
+        let ptr = shard.ptr;
+        let len = shard.len;
+        shard.ptr = ptr::null_mut();
+        let file = shard.file.try_clone().map_err(|err| {
+            // SAFETY: Releasing mapping and flock since promotion failed.
+            unsafe {
+                if is_locked {
+                    #[cfg(not(miri))]
+                    libc::munlock(ptr.cast::<libc::c_void>(), len);
+                }
+                libc::munmap(ptr.cast::<libc::c_void>(), len);
+                libc::flock(shard.file.as_raw_fd(), libc::LOCK_UN);
+            }
+            K3Error::CapabilityMismatch {
+                architecture: shard.metadata.architecture().to_owned(),
+                reason: format!("failed to clone shard fd '{}': {err}", shard.name),
+            }
+        })?;
+        // Note: original shard.file drops with PendingShard, flock stays held by duplicated fd until last fd closes.
+        ACTIVE_LOCKED_MODEL_COUNT.fetch_add(1, Ordering::Relaxed);
+        out.push((
+            shard.name.clone(),
+            LockedModelWeights {
+                file,
+                ptr,
+                len,
+                is_locked,
+                is_shared_mmap: shard.is_shared_mmap,
+                paging_plan,
+                sweep_counter: AtomicUsize::new(0),
+                tail_reclaim_count: AtomicUsize::new(0),
+                moe_prefetch_calls: AtomicUsize::new(0),
+                moe_prefetched_bytes: AtomicUsize::new(0),
+                format: shard.format,
+                metadata: shard.metadata.clone(),
+                tensor_index,
+                repack_store,
+                sidecar_config_json: None,
+            },
+        ));
+    }
+    Ok((out, should_lock))
 }
 
 impl ShardedLockedModelWeights {
@@ -3133,12 +3610,36 @@ impl ShardedLockedModelWeights {
     /// # Errors
     ///
     /// Returns [`K3Error`] if the index JSON is invalid, any shard escapes the base directory, or
-    /// memory admission refuses a shard.
+    /// memory admission refuses the model.
     pub fn open_index_with_options<P: AsRef<Path>, I: MemoryInspector>(
         index_path: P,
         n_ctx: usize,
         inspector: &I,
         no_mlock: bool,
+    ) -> Result<Self, K3Error> {
+        let mode = if no_mlock {
+            MemoryResidencyMode::ForceMmap
+        } else {
+            MemoryResidencyMode::StrictMlock
+        };
+        Self::open_index_with_residency(index_path, n_ctx, inspector, mode, None)
+    }
+
+    /// Opens a sharded Hugging Face `model.safetensors.index.json` checkpoint backed by per-shard
+    /// `MAP_SHARED` [`LockedModelWeights`] holding `flock(LOCK_SH)` and consistent arena-only
+    /// `RLIMIT_MEMLOCK` admission under [`MemoryResidencyMode::AutoMmap`] /
+    /// [`MemoryResidencyMode::ForceMmap`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] on invalid index JSON, path traversal, shard mismatch, or failed
+    /// admission.
+    pub fn open_index_with_residency<P: AsRef<Path>, I: MemoryInspector>(
+        index_path: P,
+        n_ctx: usize,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
     ) -> Result<Self, K3Error> {
         let idx_path = index_path.as_ref();
         let bytes = std::fs::read(idx_path).map_err(|err| K3Error::CapabilityMismatch {
@@ -3152,19 +3653,65 @@ impl ShardedLockedModelWeights {
         let base_dir = idx_path.parent().unwrap_or_else(|| Path::new("."));
         index.validate_shard_dir(base_dir)?;
 
-        let mut shards = BTreeMap::new();
+        let mut pending = Vec::with_capacity(index.shards().len());
+        let mut merged_descs = Vec::new();
         let mut total_weight_bytes = 0_usize;
         for shard_name in index.shards() {
             let shard_path = base_dir.join(shard_name);
-            let (locked, _recipe, _fp) =
-                LockedModelWeights::open_with_options(&shard_path, n_ctx, inspector, no_mlock)?;
-            total_weight_bytes = total_weight_bytes.saturating_add(locked.total_weight_bytes());
-            shards.insert(shard_name.clone(), locked);
+            let label = shard_path.display().to_string();
+            let (file, ptr, len, is_shared_mmap, format, metadata) =
+                open_shard_raw_mmap(&shard_path, &label)?;
+            merged_descs.extend(metadata.tensors().iter().cloned());
+            total_weight_bytes = total_weight_bytes
+                .checked_add(metadata.total_weight_bytes())
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: shard_name.clone(),
+                    offset: 0,
+                    byte_len: usize::MAX,
+                    buffer_len: 0,
+                    reason: "sharded SafeTensors total_weight_bytes overflowed usize".to_owned(),
+                })?;
+            pending.push(PendingShard {
+                name: shard_name.clone(),
+                file,
+                ptr,
+                len,
+                is_shared_mmap,
+                format,
+                metadata,
+            });
+        }
+
+        let Some(first) = pending.first() else {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "safetensors_sharded".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: 0,
+                reason: "sharded SafeTensors index contains zero shards".to_owned(),
+            });
+        };
+        let architecture = first.metadata.architecture().to_owned();
+        let merged_meta = first.metadata.clone();
+        let (locked_vec, _) = finalize_shards(
+            pending,
+            &merged_meta,
+            n_ctx,
+            inspector,
+            residency_mode,
+            memlock_ceiling_override,
+        )?;
+        let mut shards = BTreeMap::new();
+        for (name, locked) in locked_vec {
+            shards.insert(name, locked);
         }
         Ok(Self {
             index,
             shards,
             total_weight_bytes,
+            architecture,
+            moe_prefetch_calls: AtomicUsize::new(0),
+            moe_prefetched_bytes: AtomicUsize::new(0),
         })
     }
 
@@ -3174,10 +3721,75 @@ impl ShardedLockedModelWeights {
         &self.index
     }
 
+    /// Returns the model architecture identifier resolved from shard 0.
+    #[must_use]
+    pub fn architecture(&self) -> &str {
+        &self.architecture
+    }
+
     /// Returns the count of locked shard files backing this weight pool.
     #[must_use]
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// Returns the backing [`LockedModelWeights`] shard owning `tensor_name`, if present.
+    #[must_use]
+    pub fn shard_for_tensor(&self, tensor_name: &str) -> Option<&LockedModelWeights> {
+        let shard_name = self.index.shard_for_tensor(tensor_name)?;
+        self.shards.get(shard_name)
+    }
+
+    /// Returns `true` when every shard mapping is pinned via `mlock()`.
+    #[must_use]
+    pub fn all_shards_locked(&self) -> bool {
+        self.shards.values().all(LockedModelWeights::is_locked)
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages across all backing shards.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        self.shards.values().fold(0_usize, |acc, shard| {
+            acc.saturating_add(shard.reclaim_streaming_tail_pages())
+        })
+    }
+
+    /// Issues router-guided `MADV_WILLNEED` hints routed to the exact owning shard for each span.
+    #[must_use]
+    pub fn prefetch_moe_expert_spans(&self, spans: &[MoeExpertPrefetchSpan]) -> usize {
+        if spans.is_empty() {
+            return 0;
+        }
+        let mut by_shard: BTreeMap<&str, Vec<MoeExpertPrefetchSpan>> = BTreeMap::new();
+        for span in spans {
+            if let Some(shard_name) = self.index.shard_for_tensor(&span.tensor_name) {
+                by_shard.entry(shard_name).or_default().push(span.clone());
+            }
+        }
+        let mut hinted = 0_usize;
+        for (shard_name, shard_spans) in by_shard {
+            if let Some(shard) = self.shards.get(shard_name) {
+                hinted = hinted.saturating_add(shard.prefetch_moe_expert_spans(&shard_spans));
+            }
+        }
+        if hinted > 0 {
+            self.moe_prefetch_calls.fetch_add(1, Ordering::AcqRel);
+            self.moe_prefetched_bytes
+                .fetch_add(hinted, Ordering::AcqRel);
+        }
+        hinted
+    }
+
+    /// Returns total router-guided `MoE` prefetch hint batches dispatched on this sharded pool.
+    #[must_use]
+    pub fn moe_prefetch_calls(&self) -> usize {
+        self.moe_prefetch_calls.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative page-aligned bytes hinted across all shards.
+    #[must_use]
+    pub fn moe_prefetched_bytes(&self) -> usize {
+        self.moe_prefetched_bytes.load(Ordering::Acquire)
     }
 }
 
@@ -3206,11 +3818,770 @@ impl ModelWeights for ShardedLockedModelWeights {
         shard.tensor(name)
     }
 
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.index.shard_for_tensor(name).is_some()
+    }
+
     fn tensor_count(&self) -> usize {
         self.index.tensor_count()
     }
 
     fn total_weight_bytes(&self) -> usize {
         self.total_weight_bytes
+    }
+}
+
+/// Multi-shard split `GGUF` (`<stem>-NNNNN-of-MMMMM.gguf`) weight pool backed by per-shard
+/// `MAP_SHARED` [`LockedModelWeights`] holding `flock(LOCK_SH)` and consistent container-wide
+/// arena-only `RLIMIT_MEMLOCK` admission (`#381`).
+#[derive(Debug)]
+pub struct SplitGgufLockedModelWeights {
+    shards: Vec<(String, LockedModelWeights)>,
+    tensor_locations: BTreeMap<String, jero_core::ShardTensorLocation>,
+    metadata: ModelMetadata,
+    total_weight_bytes: usize,
+    moe_prefetch_calls: AtomicUsize,
+    moe_prefetched_bytes: AtomicUsize,
+}
+
+impl SplitGgufLockedModelWeights {
+    /// Opens and validates an explicit slice of split `GGUF` shard file paths with the given
+    /// [`MemoryResidencyMode`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] on invalid filenames, missing/duplicate shards, mismatched
+    /// architectures, duplicate tensors, or failed memory admission.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates split GGUF naming, shard completeness, merged metadata, and atomic mmap admission"
+    )]
+    pub fn open_split_gguf_with_residency<P: AsRef<Path>, I: MemoryInspector>(
+        shard_paths: &[P],
+        n_ctx: usize,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
+    ) -> Result<Self, K3Error> {
+        if shard_paths.is_empty() || shard_paths.len() > jero_core::MAX_MODEL_SHARDS {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: "split_gguf".to_owned(),
+                offset: 0,
+                byte_len: shard_paths.len(),
+                buffer_len: jero_core::MAX_MODEL_SHARDS,
+                reason: format!(
+                    "split GGUF shard count {} must be in 1..={}",
+                    shard_paths.len(),
+                    jero_core::MAX_MODEL_SHARDS
+                ),
+            });
+        }
+
+        let mut indexed: Vec<(usize, String, PendingShard)> = Vec::with_capacity(shard_paths.len());
+        let mut expected_stem: Option<String> = None;
+        let mut expected_count: Option<usize> = None;
+        let mut seen_indices = std::collections::BTreeSet::new();
+
+        for path_ref in shard_paths {
+            let path = path_ref.as_ref();
+            let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+                K3Error::TensorBoundsError {
+                    tensor_name: "split_gguf".to_owned(),
+                    offset: 0,
+                    byte_len: 0,
+                    buffer_len: 0,
+                    reason: format!("invalid UTF-8 split GGUF path '{}'", path.display()),
+                }
+            })?;
+            let split_info = jero_core::parse_split_gguf_filename(file_name)?;
+            let sort_key = if let Some((stem, shard_no, shard_count)) = split_info {
+                if let Some(prev_stem) = &expected_stem
+                    && prev_stem != &stem
+                {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: file_name.to_owned(),
+                        offset: 0,
+                        byte_len: 0,
+                        buffer_len: 0,
+                        reason: format!(
+                            "inconsistent split GGUF stem '{stem}' (expected '{prev_stem}')"
+                        ),
+                    });
+                } else if expected_stem.is_none() {
+                    expected_stem = Some(stem);
+                }
+                if let Some(prev_count) = expected_count
+                    && prev_count != shard_count
+                {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: file_name.to_owned(),
+                        offset: 0,
+                        byte_len: shard_count,
+                        buffer_len: prev_count,
+                        reason: format!(
+                            "inconsistent split GGUF shard count {shard_count} (expected {prev_count})"
+                        ),
+                    });
+                }
+                expected_count = Some(shard_count);
+                if !seen_indices.insert(shard_no) {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: file_name.to_owned(),
+                        offset: 0,
+                        byte_len: shard_no,
+                        buffer_len: shard_count,
+                        reason: format!("duplicate split GGUF shard index {shard_no}"),
+                    });
+                }
+                shard_no
+            } else {
+                indexed.len() + 1
+            };
+
+            let label = path.display().to_string();
+            let (file, ptr, len, is_shared_mmap, format, metadata) =
+                open_shard_raw_mmap(path, &label)?;
+            if format != ModelContainerFormat::Gguf {
+                // SAFETY: Dropping temporary PendingShard unmaps and releases flock cleanly.
+                let _guard = PendingShard {
+                    name: file_name.to_owned(),
+                    file,
+                    ptr,
+                    len,
+                    is_shared_mmap,
+                    format,
+                    metadata,
+                };
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "split_gguf".to_owned(),
+                    reason: format!("split GGUF shard '{file_name}' is not a valid GGUF container"),
+                });
+            }
+            indexed.push((
+                sort_key,
+                file_name.to_owned(),
+                PendingShard {
+                    name: file_name.to_owned(),
+                    file,
+                    ptr,
+                    len,
+                    is_shared_mmap,
+                    format,
+                    metadata,
+                },
+            ));
+        }
+
+        if let Some(expected) = expected_count {
+            if indexed.len() != expected {
+                return Err(K3Error::TensorBoundsError {
+                    tensor_name: "split_gguf".to_owned(),
+                    offset: 0,
+                    byte_len: indexed.len(),
+                    buffer_len: expected,
+                    reason: format!(
+                        "incomplete split GGUF set: got {} shards, expected {expected}",
+                        indexed.len()
+                    ),
+                });
+            }
+            for no in 1..=expected {
+                if !seen_indices.contains(&no) {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: "split_gguf".to_owned(),
+                        offset: 0,
+                        byte_len: no,
+                        buffer_len: expected,
+                        reason: format!("missing split GGUF shard index {no} of {expected}"),
+                    });
+                }
+            }
+        }
+
+        indexed.sort_by_key(|(key, _, _)| *key);
+        let primary_arch = indexed[0].2.metadata.architecture().to_owned();
+        let mut tensor_locations = BTreeMap::new();
+        let mut merged_descs = Vec::new();
+        let mut total_weight_bytes = 0_usize;
+        let mut pending = Vec::with_capacity(indexed.len());
+
+        for (shard_index, (_, shard_name, shard)) in indexed.into_iter().enumerate() {
+            if shard.metadata.architecture() != primary_arch {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: shard.metadata.architecture().to_owned(),
+                    reason: format!(
+                        "split GGUF shard '{shard_name}' declares '{}' (expected '{primary_arch}')",
+                        shard.metadata.architecture()
+                    ),
+                });
+            }
+            for desc in shard.metadata.tensors() {
+                if tensor_locations.contains_key(desc.name()) {
+                    return Err(K3Error::TensorBoundsError {
+                        tensor_name: desc.name().to_owned(),
+                        offset: desc.absolute_offset(),
+                        byte_len: desc.byte_len(),
+                        buffer_len: shard.len,
+                        reason: format!(
+                            "duplicate tensor '{}' across split GGUF shards",
+                            desc.name()
+                        ),
+                    });
+                }
+                tensor_locations.insert(
+                    desc.name().to_owned(),
+                    jero_core::ShardTensorLocation {
+                        shard_index,
+                        shard_name: shard_name.clone(),
+                        absolute_offset: desc.absolute_offset(),
+                        byte_len: desc.byte_len(),
+                        quant: desc.quant(),
+                    },
+                );
+                merged_descs.push(desc.clone());
+            }
+            total_weight_bytes = total_weight_bytes
+                .checked_add(shard.metadata.total_weight_bytes())
+                .ok_or_else(|| K3Error::TensorBoundsError {
+                    tensor_name: shard_name,
+                    offset: 0,
+                    byte_len: usize::MAX,
+                    buffer_len: 0,
+                    reason: "split GGUF total_weight_bytes overflowed usize".to_owned(),
+                })?;
+            pending.push(shard);
+        }
+
+        let merged_meta = pending[0].metadata.clone();
+        let (shards, _) = finalize_shards(
+            pending,
+            &merged_meta,
+            n_ctx,
+            inspector,
+            residency_mode,
+            memlock_ceiling_override,
+        )?;
+        Ok(Self {
+            shards,
+            tensor_locations,
+            metadata: merged_meta,
+            total_weight_bytes,
+            moe_prefetch_calls: AtomicUsize::new(0),
+            moe_prefetched_bytes: AtomicUsize::new(0),
+        })
+    }
+
+    /// Discovers all sibling shards from any split `GGUF` path (`<stem>-NNNNN-of-MMMMM.gguf`)
+    /// and opens the container with the requested [`MemoryResidencyMode`].
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::open_split_gguf_with_residency`].
+    pub fn open_from_any_shard<P: AsRef<Path>, I: MemoryInspector>(
+        shard_path: P,
+        n_ctx: usize,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
+    ) -> Result<Self, K3Error> {
+        let path = shard_path.as_ref();
+        let file_name = path.file_name().and_then(|s| s.to_str()).ok_or_else(|| {
+            K3Error::TensorBoundsError {
+                tensor_name: "split_gguf".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: 0,
+                reason: format!("invalid UTF-8 split GGUF path '{}'", path.display()),
+            }
+        })?;
+        let Some((stem, _no, shard_count)) = jero_core::parse_split_gguf_filename(file_name)?
+        else {
+            return Self::open_split_gguf_with_residency(
+                &[path],
+                n_ctx,
+                inspector,
+                residency_mode,
+                memlock_ceiling_override,
+            );
+        };
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let mut all_paths = Vec::with_capacity(shard_count);
+        for no in 1..=shard_count {
+            all_paths.push(parent.join(format!("{stem}-{no:05}-of-{shard_count:05}.gguf")));
+        }
+        Self::open_split_gguf_with_residency(
+            &all_paths,
+            n_ctx,
+            inspector,
+            residency_mode,
+            memlock_ceiling_override,
+        )
+    }
+
+    /// Returns the merged [`ModelMetadata`] spanning all shards.
+    #[must_use]
+    pub const fn metadata(&self) -> &ModelMetadata {
+        &self.metadata
+    }
+
+    /// Returns the model architecture identifier from shard 0.
+    #[must_use]
+    pub fn architecture(&self) -> &str {
+        self.metadata.architecture()
+    }
+
+    /// Returns the number of loaded `GGUF` shards.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Returns physical shard ownership metadata for `name`, if present.
+    #[must_use]
+    pub fn tensor_location(&self, name: &str) -> Option<&jero_core::ShardTensorLocation> {
+        self.tensor_locations.get(name)
+    }
+
+    /// Returns `true` when every shard mapping is pinned via `mlock()`.
+    #[must_use]
+    pub fn all_shards_locked(&self) -> bool {
+        self.shards.iter().all(|(_, s)| s.is_locked())
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages across all backing shards.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        self.shards.iter().fold(0_usize, |acc, (_, shard)| {
+            acc.saturating_add(shard.reclaim_streaming_tail_pages())
+        })
+    }
+
+    /// Issues router-guided `MADV_WILLNEED` hints routed to the exact owning `GGUF` shard.
+    #[must_use]
+    pub fn prefetch_moe_expert_spans(&self, spans: &[MoeExpertPrefetchSpan]) -> usize {
+        if spans.is_empty() {
+            return 0;
+        }
+        let mut by_shard: BTreeMap<usize, Vec<MoeExpertPrefetchSpan>> = BTreeMap::new();
+        for span in spans {
+            if let Some(loc) = self.tensor_locations.get(&span.tensor_name) {
+                by_shard
+                    .entry(loc.shard_index)
+                    .or_default()
+                    .push(span.clone());
+            }
+        }
+        let mut hinted = 0_usize;
+        for (idx, shard_spans) in by_shard {
+            if let Some((_, shard)) = self.shards.get(idx) {
+                hinted = hinted.saturating_add(shard.prefetch_moe_expert_spans(&shard_spans));
+            }
+        }
+        if hinted > 0 {
+            self.moe_prefetch_calls.fetch_add(1, Ordering::AcqRel);
+            self.moe_prefetched_bytes
+                .fetch_add(hinted, Ordering::AcqRel);
+        }
+        hinted
+    }
+
+    /// Returns total router-guided `MoE` prefetch hint batches dispatched on this split `GGUF` pool.
+    #[must_use]
+    pub fn moe_prefetch_calls(&self) -> usize {
+        self.moe_prefetch_calls.load(Ordering::Acquire)
+    }
+
+    /// Returns cumulative page-aligned bytes hinted across all split `GGUF` shards.
+    #[must_use]
+    pub fn moe_prefetched_bytes(&self) -> usize {
+        self.moe_prefetched_bytes.load(Ordering::Acquire)
+    }
+}
+
+impl ModelWeights for SplitGgufLockedModelWeights {
+    fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+        let loc = self
+            .tensor_locations
+            .get(name)
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: name.to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: 0,
+                reason: format!("tensor '{name}' not found in split GGUF shard table"),
+            })?;
+        self.shards[loc.shard_index].1.tensor(name)
+    }
+
+    fn contains_tensor(&self, name: &str) -> bool {
+        self.tensor_locations.contains_key(name)
+    }
+
+    fn tensor_count(&self) -> usize {
+        self.tensor_locations.len()
+    }
+
+    fn total_weight_bytes(&self) -> usize {
+        self.total_weight_bytes
+    }
+}
+
+/// Unified multi-shard weight container spanning both Hugging Face `model.safetensors.index.json`
+/// and split `GGUF` (`*-00001-of-000NN.gguf`) checkpoints with router-guided `MADV_WILLNEED`
+/// prefetch and inter-sweep tail reclamation (`#381`).
+#[derive(Debug)]
+pub enum ShardedContainerWeights {
+    /// Multi-shard `SafeTensors` container backed by `ShardedLockedModelWeights`.
+    SafeTensors(ShardedLockedModelWeights),
+    /// Split `GGUF` container backed by `SplitGgufLockedModelWeights`.
+    SplitGguf(Box<SplitGgufLockedModelWeights>),
+}
+
+impl ShardedContainerWeights {
+    /// Opens a sharded `SafeTensors` index JSON (or directory containing
+    /// `model.safetensors.index.json`) or a split `GGUF` shard path automatically.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] on invalid layout, missing shards, or failed memory admission.
+    pub fn open_auto<P: AsRef<Path>, I: MemoryInspector>(
+        path: P,
+        n_ctx: usize,
+        inspector: &I,
+        residency_mode: MemoryResidencyMode,
+        memlock_ceiling_override: Option<u64>,
+    ) -> Result<Self, K3Error> {
+        let p = path.as_ref();
+        if p.is_dir() {
+            let idx = p.join("model.safetensors.index.json");
+            return ShardedLockedModelWeights::open_index_with_residency(
+                idx,
+                n_ctx,
+                inspector,
+                residency_mode,
+                memlock_ceiling_override,
+            )
+            .map(Self::SafeTensors);
+        }
+        if p.extension().and_then(|s| s.to_str()) == Some("json") {
+            return ShardedLockedModelWeights::open_index_with_residency(
+                p,
+                n_ctx,
+                inspector,
+                residency_mode,
+                memlock_ceiling_override,
+            )
+            .map(Self::SafeTensors);
+        }
+        SplitGgufLockedModelWeights::open_from_any_shard(
+            p,
+            n_ctx,
+            inspector,
+            residency_mode,
+            memlock_ceiling_override,
+        )
+        .map(|g| Self::SplitGguf(Box::new(g)))
+    }
+
+    /// Returns the number of loaded shard mappings.
+    #[must_use]
+    pub fn shard_count(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.shard_count(),
+            Self::SplitGguf(g) => g.shard_count(),
+        }
+    }
+
+    /// Returns the resolved model architecture identifier.
+    #[must_use]
+    pub fn architecture(&self) -> &str {
+        match self {
+            Self::SafeTensors(st) => st.architecture(),
+            Self::SplitGguf(g) => g.architecture(),
+        }
+    }
+
+    /// Returns `true` when every shard mapping is pinned via `mlock()`.
+    #[must_use]
+    pub fn all_shards_locked(&self) -> bool {
+        match self {
+            Self::SafeTensors(st) => st.all_shards_locked(),
+            Self::SplitGguf(g) => g.all_shards_locked(),
+        }
+    }
+
+    /// Advises the OS kernel to drop clean streaming tail pages across all shards.
+    #[must_use]
+    pub fn reclaim_streaming_tail_pages(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.reclaim_streaming_tail_pages(),
+            Self::SplitGguf(g) => g.reclaim_streaming_tail_pages(),
+        }
+    }
+
+    /// Issues router-guided `MADV_WILLNEED` hints for active `MoE` expert byte spans.
+    #[must_use]
+    pub fn prefetch_moe_expert_spans(&self, spans: &[MoeExpertPrefetchSpan]) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.prefetch_moe_expert_spans(spans),
+            Self::SplitGguf(g) => g.prefetch_moe_expert_spans(spans),
+        }
+    }
+
+    /// Returns total `MoE` prefetch hint batches dispatched.
+    #[must_use]
+    pub fn moe_prefetch_calls(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.moe_prefetch_calls(),
+            Self::SplitGguf(g) => g.moe_prefetch_calls(),
+        }
+    }
+
+    /// Returns cumulative page-aligned bytes hinted via `MADV_WILLNEED`.
+    #[must_use]
+    pub fn moe_prefetched_bytes(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.moe_prefetched_bytes(),
+            Self::SplitGguf(g) => g.moe_prefetched_bytes(),
+        }
+    }
+}
+
+impl ModelWeights for ShardedContainerWeights {
+    fn tensor(&self, name: &str) -> Result<TensorView<'_>, K3Error> {
+        match self {
+            Self::SafeTensors(st) => st.tensor(name),
+            Self::SplitGguf(g) => g.tensor(name),
+        }
+    }
+
+    fn contains_tensor(&self, name: &str) -> bool {
+        match self {
+            Self::SafeTensors(st) => st.contains_tensor(name),
+            Self::SplitGguf(g) => g.contains_tensor(name),
+        }
+    }
+
+    fn tensor_count(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.tensor_count(),
+            Self::SplitGguf(g) => g.tensor_count(),
+        }
+    }
+
+    fn total_weight_bytes(&self) -> usize {
+        match self {
+            Self::SafeTensors(st) => st.total_weight_bytes(),
+            Self::SplitGguf(g) => g.total_weight_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod m13_tests {
+    use super::*;
+    use crate::memory::MockMemoryInspector;
+    use jero_core::QuantType;
+    use jero_core::safetensors::test_helpers::create_synthetic_safetensors;
+    use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+    #[test]
+    fn test_m13_nvfp4_mxfp8_skip_repack_and_gemma3n_ple_sparse_random() {
+        #[cfg(feature = "jero-kernels-rvv")]
+        {
+            assert!(!is_repackable_tensor_spec(
+                "blk.0.attn_q.weight",
+                &[256, 256],
+                QuantType::NVFP4
+            ));
+            assert!(!is_repackable_tensor_spec(
+                "blk.0.attn_q.weight",
+                &[256, 256],
+                QuantType::MXFP8
+            ));
+            let nv_bytes = [0x40_u8; 9];
+            let nv_view = TensorView::from_bytes("w.nvfp4", QuantType::NVFP4, &[16], 0, &nv_bytes)
+                .expect("nvfp4 view");
+            assert!(matches!(
+                repack_tensor_parallel(
+                    &TensorView::from_bytes("w2", QuantType::NVFP4, &[16, 1], 0, &nv_bytes)
+                        .unwrap(),
+                    None
+                ),
+                Err(K3Error::CapabilityMismatch { .. })
+            ));
+            assert_eq!(nv_view.quant(), QuantType::NVFP4);
+            let mx_bytes = [127_u8; 33];
+            assert!(matches!(
+                repack_tensor_parallel(
+                    &TensorView::from_bytes("m2", QuantType::MXFP8, &[32, 1], 0, &mx_bytes)
+                        .unwrap(),
+                    None
+                ),
+                Err(K3Error::CapabilityMismatch { .. })
+            ));
+        }
+
+        // Verify Gemma 3n PLE tensors classify as SparseRandom and appear in MmapPagingPlan::random_ranges.
+        let bytes = create_synthetic_gguf_v3_with_kvs(
+            "gemma3n",
+            32,
+            &[
+                ("gemma3n.block_count", jero_core::GgufValue::Uint32(1)),
+                ("gemma3n.embedding_length", jero_core::GgufValue::Uint32(32)),
+                ("gemma3n.context_length", jero_core::GgufValue::Uint32(64)),
+            ],
+            &[(
+                "model.embed_tokens_per_layer.weight",
+                QuantType::F32,
+                &[32_usize, 1024][..],
+            )],
+        );
+        let gguf = GgufFile::parse(&bytes).expect("parse gemma3n");
+        let desc = gguf
+            .metadata()
+            .find_tensor("model.embed_tokens_per_layer.weight")
+            .unwrap();
+        assert_eq!(classify_tensor_access(desc), TensorAccessKind::SparseRandom);
+        let plan = MmapPagingPlan::compute(gguf.metadata(), bytes.len(), 4096, 1024, 0, false);
+        assert!(plan.is_oversized);
+        assert_ne!(plan.random_ranges, [] as [(usize, usize); 0]);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_m13_sharded_safetensors_auto_mmap_and_moe_prefetch() {
+        let dir = std::env::temp_dir().join(format!("jero-engine-m13-st-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let w_payload = vec![0_u8; 8192];
+        let st1 = create_synthetic_safetensors(
+            &[("model_type", "qwen3moe")],
+            &[(
+                "blk.0.ffn_gate_exps.weight",
+                QuantType::F32,
+                &[32, 64],
+                &w_payload,
+            )],
+        );
+        let st2 = create_synthetic_safetensors(
+            &[("model_type", "qwen3moe")],
+            &[(
+                "blk.1.ffn_down_exps.weight",
+                QuantType::F32,
+                &[32, 64],
+                &w_payload,
+            )],
+        );
+        std::fs::write(dir.join("model-00001-of-00002.safetensors"), &st1).unwrap();
+        std::fs::write(dir.join("model-00002-of-00002.safetensors"), &st2).unwrap();
+        let idx_json = r#"{"metadata":{"total_size":16384},"weight_map":{"blk.0.ffn_gate_exps.weight":"model-00001-of-00002.safetensors","blk.1.ffn_down_exps.weight":"model-00002-of-00002.safetensors"}}"#;
+        let idx_path = dir.join("model.safetensors.index.json");
+        std::fs::write(&idx_path, idx_json).unwrap();
+
+        let insp = MockMemoryInspector::new(64 * 1024 * 1024, 4096);
+        let st_container = ShardedContainerWeights::open_auto(
+            &idx_path,
+            16,
+            &insp,
+            MemoryResidencyMode::AutoMmap,
+            None,
+        )
+        .expect("sharded safetensors AutoMmap");
+        assert_eq!(st_container.shard_count(), 2);
+        assert!(!st_container.all_shards_locked());
+        assert_eq!(st_container.tensor_count(), 2);
+
+        let spans = [
+            MoeExpertPrefetchSpan::new("blk.0.ffn_gate_exps.weight", 0, 4096),
+            MoeExpertPrefetchSpan::new("blk.1.ffn_down_exps.weight", 0, 4096),
+            MoeExpertPrefetchSpan::new("blk.0.ffn_gate_exps.weight", 999_999, 4096),
+        ];
+        let hinted = st_container.prefetch_moe_expert_spans(&spans);
+        assert!(hinted >= 8192);
+        assert_eq!(st_container.moe_prefetch_calls(), 1);
+        assert_eq!(st_container.moe_prefetched_bytes(), hinted);
+        let _ = st_container.reclaim_streaming_tail_pages();
+        drop(st_container);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_m13_split_gguf_force_mmap_and_moe_prefetch() {
+        let dir = std::env::temp_dir().join(format!("jero-engine-m13-gguf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let g1 = create_synthetic_gguf_v3_with_kvs(
+            "llama",
+            32,
+            &[
+                ("split.no", jero_core::GgufValue::Uint16(0)),
+                ("split.count", jero_core::GgufValue::Uint16(2)),
+                ("llama.block_count", jero_core::GgufValue::Uint32(2)),
+                ("llama.embedding_length", jero_core::GgufValue::Uint32(32)),
+                (
+                    "llama.attention.head_count",
+                    jero_core::GgufValue::Uint32(2),
+                ),
+                (
+                    "llama.attention.head_count_kv",
+                    jero_core::GgufValue::Uint32(2),
+                ),
+                ("llama.context_length", jero_core::GgufValue::Uint32(64)),
+            ],
+            &[("blk.0.ffn_gate_exps.weight", QuantType::F32, &[32, 64])],
+        );
+        let g2 = create_synthetic_gguf_v3_with_kvs(
+            "llama",
+            32,
+            &[
+                ("split.no", jero_core::GgufValue::Uint16(1)),
+                ("split.count", jero_core::GgufValue::Uint16(2)),
+                ("llama.block_count", jero_core::GgufValue::Uint32(2)),
+                ("llama.embedding_length", jero_core::GgufValue::Uint32(32)),
+                (
+                    "llama.attention.head_count",
+                    jero_core::GgufValue::Uint32(2),
+                ),
+                (
+                    "llama.attention.head_count_kv",
+                    jero_core::GgufValue::Uint32(2),
+                ),
+                ("llama.context_length", jero_core::GgufValue::Uint32(64)),
+            ],
+            &[("blk.1.ffn_down_exps.weight", QuantType::F32, &[32, 64])],
+        );
+        let g1_path = dir.join("test-model-00001-of-00002.gguf");
+        let g2_path = dir.join("test-model-00002-of-00002.gguf");
+        std::fs::write(&g1_path, &g1).unwrap();
+        std::fs::write(&g2_path, &g2).unwrap();
+
+        let insp = MockMemoryInspector::new(64 * 1024 * 1024, 4096);
+        let gguf_container = ShardedContainerWeights::open_auto(
+            &g1_path,
+            16,
+            &insp,
+            MemoryResidencyMode::ForceMmap,
+            None,
+        )
+        .expect("split gguf ForceMmap");
+        assert_eq!(gguf_container.shard_count(), 2);
+        assert_eq!(gguf_container.architecture(), "llama");
+        assert!(gguf_container.contains_tensor("blk.0.ffn_gate_exps.weight"));
+        assert!(gguf_container.contains_tensor("blk.1.ffn_down_exps.weight"));
+        let spans = [
+            MoeExpertPrefetchSpan::new("blk.0.ffn_gate_exps.weight", 0, 4096),
+            MoeExpertPrefetchSpan::new("blk.1.ffn_down_exps.weight", 0, 4096),
+            MoeExpertPrefetchSpan::new("blk.0.ffn_gate_exps.weight", 999_999, 4096),
+        ];
+        let g_hinted = gguf_container.prefetch_moe_expert_spans(&spans);
+        assert!(g_hinted >= 8192);
+        assert_eq!(gguf_container.moe_prefetch_calls(), 1);
+        assert_eq!(gguf_container.moe_prefetched_bytes(), g_hinted);
+        drop(gguf_container);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

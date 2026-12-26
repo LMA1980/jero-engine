@@ -488,7 +488,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-dory"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#1f5bc88c9b727a26cfbe116a5230019edbd3af5b"
+source = "git+https://github.com/LMA1980/jero-arch-dory.git?branch=main#47366d144245de2aa9769b8e763ba81930c8273c"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -508,7 +508,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-gemma"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#020c078cfa1e109177e3326ee9334a521822f06f"
+source = "git+https://github.com/LMA1980/jero-arch-gemma.git?branch=main#ee5cbcc6923545d879c0842ace9d68f0a5dbc326"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -518,7 +518,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-llama"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#c81a19d65041e56cca635a9beda2b2e38890d305"
+source = "git+https://github.com/LMA1980/jero-arch-llama.git?branch=main#d0a90c4d90aa2ff7b14a94b7c97354e833cd6e67"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -538,7 +538,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-mistral"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#99fb3fdf564263dcc32b8cb2b1b1b138c7756d88"
+source = "git+https://github.com/LMA1980/jero-arch-mistral.git?branch=main#6953171cde0b2b52449c70ff512314529fa2cc10"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -558,7 +558,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-qwen"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#1075b24fcabcf696ac8b6206bb7575598c3c657c"
+source = "git+https://github.com/LMA1980/jero-arch-qwen.git?branch=main#3a821f52b9f0fdc20237fb3d362b2c30d5858224"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -568,7 +568,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-ssm"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#81c16aa73e9e8f238d4813f6873eb099a6e415bb"
+source = "git+https://github.com/LMA1980/jero-arch-ssm.git?branch=main#6ae86a612533aa8e1a3967825252b3dfcb48cd8f"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -587,7 +587,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-vision"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#ff94aa9b62f6a11ffd61dc6d81220c266803dfa3"
+source = "git+https://github.com/LMA1980/jero-arch-vision.git?branch=main#b16c94c61e6c2068dc75084e6393a121b3b2287e"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -597,7 +597,7 @@ dependencies = [
 [[package]]
 name = "jero-arch-whisper"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#9d22ff64d875e667c113fd7c499636ba7ae4ef87"
+source = "git+https://github.com/LMA1980/jero-arch-whisper.git?branch=main#e095d4c5210b452dfe1c6fb747fec143aeb6354c"
 dependencies = [
  "jero-core",
  "jero-kernels-rvv",
@@ -607,7 +607,7 @@ dependencies = [
 [[package]]
 name = "jero-core"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-core.git?branch=main#28e200da71dc56a83b4f3b78e4faf52124a032a3"
+source = "git+https://github.com/LMA1980/jero-core.git?branch=main#f26eff9123e9ae4c9dc8bdd7c85ea46675669473"
 dependencies = [
  "arrow-array",
  "arrow-buffer",
@@ -662,7 +662,7 @@ dependencies = [
 [[package]]
 name = "jero-kernels-rvv"
 version = "0.1.0"
-source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#6caa2de4c84f5bf5717ef5ffbc7a3d64c0fc5ef2"
+source = "git+https://github.com/LMA1980/jero-kernels-rvv.git?branch=main#7a5d72c1c7c868a188e2d86b0b038554513cd518"
 dependencies = [
  "jero-core",
  "rayon",
