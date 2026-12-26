@@ -26,7 +26,8 @@ use jero_kernels_rvv::repack::{
 
 use crate::affinity::WorkerPool;
 use crate::capability::{
-    extract_sidecar_usize, verify_model_capabilities, verify_safetensors_capabilities_with_sidecar,
+    extract_sidecar_context_length, verify_model_capabilities,
+    verify_safetensors_capabilities_with_sidecar,
 };
 use crate::memory::{
     MemoryFootprint, MemoryInspector, MemoryResidencyMode, SystemMemoryInspector,
@@ -1098,7 +1099,7 @@ fn open_from_file_inner<I: MemoryInspector>(
             };
             let sidecar_ctx = sidecar_config_json
                 .as_deref()
-                .and_then(|cfg| extract_sidecar_usize(cfg, "context_length"));
+                .and_then(extract_sidecar_context_length);
             let effective_n_ctx = if let Some(n) = opt_n_ctx {
                 n
             } else {
