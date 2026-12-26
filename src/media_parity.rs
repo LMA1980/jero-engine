@@ -275,6 +275,9 @@ pub struct MediaParityReport {
     pub psnr_db: f64,
     /// `true` when all floating-point samples/vertices were verified finite.
     pub all_finite: bool,
+    /// Optional in-process recipe synthesis duration in milliseconds (excludes CLI startup and disk I/O).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synthesis_ms: Option<f64>,
 }
 
 /// Builds a [`MediaParityReport`] from a deterministic `f32` PCM buffer.
@@ -304,6 +307,7 @@ pub fn evaluate_media_parity_pcm(
         snr_db,
         psnr_db,
         all_finite: true,
+        synthesis_ms: None,
     })
 }
 
@@ -332,6 +336,7 @@ pub fn evaluate_media_parity_rgb(
         snr_db,
         psnr_db,
         all_finite: true,
+        synthesis_ms: None,
     })
 }
 
@@ -376,6 +381,7 @@ pub fn evaluate_media_parity_bytes(
         snr_db,
         psnr_db,
         all_finite: true,
+        synthesis_ms: None,
     })
 }
 
