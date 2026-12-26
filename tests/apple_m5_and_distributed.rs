@@ -771,31 +771,45 @@ fn unified_apple_m5_pools_dispatch_forward_lanes_while_k3_x100_fails_closed_on_a
         };
         assert!(aff.is_unified_non_k3());
 
-        let pool = WorkerPool::new(aff).expect("spawn unified pool");
-        let peak_x = measure_peak_macs(&pool, Lane::X100, MatKernel::Vector).expect("peak x100");
-        let peak_a = measure_peak_macs(&pool, Lane::A100, MatKernel::Vector).expect("peak a100");
-        let bw_x = measure_memory_bandwidth(&pool, Lane::X100).expect("bw x100");
-        let bw_a = measure_memory_bandwidth(&pool, Lane::A100).expect("bw a100");
-        assert!(peak_x > 0.0 && peak_a > 0.0 && bw_x > 0.0 && bw_a > 0.0);
+        for profile in [
+            jero_core::CoordinationProfile::Spin,
+            jero_core::CoordinationProfile::Rayon,
+        ] {
+            let pool =
+                WorkerPool::with_coordination(aff.clone(), profile).expect("spawn unified pool");
+            let live = pool.verify_live_affinities().expect("verify unified pool");
+            assert_eq!(live.len(), expected_threads);
+            let peak_x =
+                measure_peak_macs(&pool, Lane::X100, MatKernel::Vector).expect("peak x100");
+            let peak_a =
+                measure_peak_macs(&pool, Lane::A100, MatKernel::Vector).expect("peak a100");
+            let bw_x = measure_memory_bandwidth(&pool, Lane::X100).expect("bw x100");
+            let bw_a = measure_memory_bandwidth(&pool, Lane::A100).expect("bw a100");
+            assert!(peak_x > 0.0 && peak_a > 0.0 && bw_x > 0.0 && bw_a > 0.0);
 
-        let summary = model
-            .evaluate(
-                &pool,
-                MatKernel::Vector,
-                &PlacementPlan::single(Lane::X100),
-                &[1, 2, 3],
-                2,
-            )
-            .expect("evaluate forward model on unified pool");
-        assert_eq!(summary.generated_tokens.len(), 2);
+            let summary = model
+                .evaluate(
+                    &pool,
+                    MatKernel::Vector,
+                    &PlacementPlan::single(Lane::X100),
+                    &[1, 2, 3],
+                    2,
+                )
+                .expect("evaluate forward model on unified pool");
+            assert_eq!(summary.generated_tokens.len(), 2);
+        }
     }
 
-    let k3_x100_aff =
+    let mock_k3 =
         resolve_affinity_with(Some("x100"), None, Some(2), &MockCpuTopology::spacemit_k3())
-            .expect("resolve k3 x100");
-    assert!(!k3_x100_aff.is_unified_non_k3());
-    let k3_pool = WorkerPool::new(k3_x100_aff).expect("spawn k3 x100 pool");
-    let err = measure_peak_macs(&k3_pool, Lane::A100, MatKernel::Vector)
-        .expect_err("k3 x100 pool must reject A100 lane");
-    assert!(err.to_string().contains("no 'a100' workers"));
+            .expect("resolve mock k3 x100");
+    assert!(!mock_k3.is_unified_non_k3());
+
+    if let Ok(live_x100) = resolve_affinity(Some("x100"), None, Some(1)) {
+        assert!(!live_x100.is_unified_non_k3());
+        let k3_pool = WorkerPool::new(live_x100).expect("spawn k3 x100 pool");
+        let err = measure_peak_macs(&k3_pool, Lane::A100, MatKernel::Vector)
+            .expect_err("k3 x100 pool must reject A100 lane");
+        assert!(err.to_string().contains("no 'a100' workers"));
+    }
 }

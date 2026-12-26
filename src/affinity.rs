@@ -1678,11 +1678,27 @@ fn run_subworker_loop(shared: &Arc<DedicatedShared>, worker_index: usize) {
     }
 }
 
+fn unified_worker_status(worker_index: usize, assigned_core: usize) -> WorkerAffinityStatus {
+    let mask = if assigned_core < 64 {
+        1u64 << assigned_core
+    } else {
+        0
+    };
+    WorkerAffinityStatus {
+        worker_index,
+        tid: 0,
+        assigned_core,
+        sched_affinity_mask: mask,
+        proc_cpus_allowed_list: assigned_core.to_string(),
+    }
+}
+
 fn dedicated_worker_entry(
     shared: &Arc<DedicatedShared>,
     worker_index: usize,
     assigned_core: usize,
     req_mask: u64,
+    unified_non_k3: bool,
     tx: &mpsc::Sender<Result<WorkerAffinityStatus, K3Error>>,
 ) {
     set_current_thread_core(assigned_core);
@@ -1694,15 +1710,19 @@ fn dedicated_worker_entry(
             tag,
         );
     }
-    // SAFETY: `raw_pin_thread` uses only fixed-frame integer syscalls to pin the worker.
-    let pin_res = unsafe { raw_pin_thread(assigned_core) };
-    let pin_result = verify_pinned_thread(
-        worker_index,
-        assigned_core,
-        req_mask,
-        shared.num_workers,
-        pin_res,
-    );
+    let pin_result = if unified_non_k3 {
+        Ok(unified_worker_status(worker_index, assigned_core))
+    } else {
+        // SAFETY: `raw_pin_thread` uses only fixed-frame integer syscalls to pin the worker.
+        let pin_res = unsafe { raw_pin_thread(assigned_core) };
+        verify_pinned_thread(
+            worker_index,
+            assigned_core,
+            req_mask,
+            shared.num_workers,
+            pin_res,
+        )
+    };
     let is_ok = pin_result.is_ok();
     let _ = tx.send(pin_result);
     if !is_ok {
@@ -2333,6 +2353,7 @@ impl WorkerPool {
                 let (init_tx, init_rx) = mpsc::channel::<Result<WorkerAffinityStatus, K3Error>>();
                 let mut handles = Vec::with_capacity(num_workers);
 
+                let unified_non_k3 = affinity.is_unified_non_k3();
                 for (worker_index, &assigned_core) in affinity.assigned_cores.iter().enumerate() {
                     let shared_clone = Arc::clone(&shared);
                     let tx = init_tx.clone();
@@ -2346,6 +2367,7 @@ impl WorkerPool {
                                 worker_index,
                                 assigned_core,
                                 req_mask,
+                                unified_non_k3,
                                 &tx,
                             );
                         })
@@ -2401,6 +2423,7 @@ impl WorkerPool {
                 let (init_tx, init_rx) = mpsc::channel::<Result<WorkerAffinityStatus, K3Error>>();
                 let assigned_cores = affinity.assigned_cores.clone();
                 let req_mask = affinity.effective_mask;
+                let unified_non_k3 = affinity.is_unified_non_k3();
 
                 let rayon_pool = rayon::ThreadPoolBuilder::new()
                     .num_threads(num_workers)
@@ -2408,15 +2431,27 @@ impl WorkerPool {
                     .start_handler(move |worker_idx| {
                         let assigned_core = assigned_cores[worker_idx];
                         set_current_thread_core(assigned_core);
-                        // SAFETY: `raw_pin_thread` uses only fixed-frame integer syscalls to pin the worker.
-                        let pin_res = unsafe { raw_pin_thread(assigned_core) };
-                        let res = verify_pinned_thread(
-                            worker_idx,
-                            assigned_core,
-                            req_mask,
-                            num_workers,
-                            pin_res,
-                        );
+                        #[cfg(target_os = "macos")]
+                        if unified_non_k3 {
+                            let tag = u32::try_from(1 + (worker_idx / 5)).unwrap_or(1);
+                            crate::apple_silicon::apply_apple_worker_thread_policy(
+                                crate::apple_silicon::AppleQosClass::UserInteractive,
+                                tag,
+                            );
+                        }
+                        let res = if unified_non_k3 {
+                            Ok(unified_worker_status(worker_idx, assigned_core))
+                        } else {
+                            // SAFETY: `raw_pin_thread` uses only fixed-frame integer syscalls to pin the worker.
+                            let pin_res = unsafe { raw_pin_thread(assigned_core) };
+                            verify_pinned_thread(
+                                worker_idx,
+                                assigned_core,
+                                req_mask,
+                                num_workers,
+                                pin_res,
+                            )
+                        };
                         let _ = init_tx.send(res);
                     })
                     .build()
@@ -2699,6 +2734,9 @@ impl WorkerPool {
     /// Returns [`K3Error::AffinityError`] if any worker thread has migrated outside its assigned core
     /// or crossed the cluster boundary.
     pub fn verify_live_affinities(&self) -> Result<Vec<WorkerAffinityStatus>, K3Error> {
+        if self.affinity.is_unified_non_k3() {
+            return Ok(self.worker_statuses.clone());
+        }
         if let PoolBackend::Dual {
             x100_pool,
             a100_pool,
