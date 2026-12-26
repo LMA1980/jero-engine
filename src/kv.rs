@@ -163,6 +163,10 @@ impl SingleSlotKvArena {
         if !crate::memory::architecture_requires_kv_cache(metadata.architecture()) {
             return Ok(Self::empty(n_ctx));
         }
+        if metadata.architecture() == "dory2" {
+            let layout = crate::memory::compute_dory2_arena_layout(metadata, n_ctx, None, None)?;
+            return Self::allocate_dory2_layout(layout, n_ctx, lock_pages);
+        }
         if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, lock_pages) {
             return res;
         }
@@ -275,6 +279,16 @@ impl SingleSlotKvArena {
         if !crate::memory::architecture_requires_kv_cache(metadata.architecture()) {
             return Ok(Self::empty(n_ctx));
         }
+        if metadata.architecture() == "dory2" {
+            #[cfg(feature = "jero-arch-dory")]
+            let layout = {
+                let recipe = crate::memory::hydrate_dory2_recipe_from_gguf_for_sizing(gguf)?;
+                crate::memory::compute_dory2_arena_layout_from_recipe(&recipe, n_ctx, None, None)?
+            };
+            #[cfg(not(feature = "jero-arch-dory"))]
+            let layout = crate::memory::compute_dory2_arena_layout(metadata, n_ctx, None, None)?;
+            return Self::allocate_dory2_layout(layout, n_ctx, lock_pages);
+        }
         if let Some(res) = Self::try_allocate_recurrent_or_hybrid(metadata, n_ctx, lock_pages) {
             return res;
         }
@@ -318,11 +332,128 @@ impl SingleSlotKvArena {
         Self::with_dimensions_mlock(layer_count, head_count_kv, head_dim, n_ctx, lock_pages)
     }
 
+    fn allocate_dory2_layout(
+        d2: crate::memory::Dory2ArenaLayout,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Result<Self, K3Error> {
+        let page_size = system_page_size();
+        let total_elements = d2.total_elements.max(1);
+        let raw_bytes = total_elements
+            .checked_mul(size_of::<f32>())
+            .ok_or_else(|| K3Error::TensorBoundsError {
+                tensor_name: "kv_arena".to_owned(),
+                offset: 0,
+                byte_len: 0,
+                buffer_len: usize::MAX,
+                reason: "dory2 arena byte size overflowed usize".to_owned(),
+            })?;
+        let aligned_bytes = align_up(raw_bytes, page_size);
+        let elements_per_token = 2_usize
+            .saturating_mul(d2.attn_layers)
+            .saturating_mul(d2.head_count_kv)
+            .saturating_mul(d2.head_dim);
+        let elements_per_block = KV_BLOCK_SIZE.saturating_mul(elements_per_token);
+        let layout = ArenaLayout {
+            num_blocks: if d2.attn_layers > 0 {
+                n_ctx.div_ceil(KV_BLOCK_SIZE)
+            } else {
+                0
+            },
+            elements_per_token,
+            elements_per_block,
+            total_elements,
+            aligned_bytes,
+        };
+        Self::allocate_locked_arena(
+            layout,
+            n_ctx,
+            d2.attn_layers.max(1),
+            d2.head_count_kv,
+            d2.head_dim,
+            None,
+            lock_pages,
+        )
+    }
+
+    fn try_allocate_dory_variant_or_audio(
+        metadata: &ModelMetadata,
+        n_ctx: usize,
+        lock_pages: bool,
+    ) -> Option<Result<Self, K3Error>> {
+        let arch = metadata.architecture();
+        let page_size = system_page_size();
+        #[cfg(feature = "jero-arch-dory")]
+        if arch == "ricursive" || arch == "domynedge" {
+            let res = (|| {
+                let geom = if arch == "ricursive" {
+                    jero_arch_dory::RicursiveRecipe::from_metadata(metadata)?.kv_geometry(n_ctx)?
+                } else {
+                    jero_arch_dory::DomynEdgeRecipe::from_metadata(metadata)?.kv_geometry(n_ctx)?
+                };
+                let total_elements = geom.required_f32_len()?.max(1);
+                let aligned_bytes = align_up(total_elements * size_of::<f32>(), page_size);
+                let elements_per_token = 2_usize
+                    .saturating_mul(geom.num_layers)
+                    .saturating_mul(geom.n_heads_kv)
+                    .saturating_mul(geom.head_dim);
+                let layout = ArenaLayout {
+                    num_blocks: n_ctx.div_ceil(KV_BLOCK_SIZE),
+                    elements_per_token,
+                    elements_per_block: KV_BLOCK_SIZE.saturating_mul(elements_per_token),
+                    total_elements,
+                    aligned_bytes,
+                };
+                Self::allocate_locked_arena(
+                    layout,
+                    n_ctx,
+                    geom.num_layers.max(1),
+                    geom.n_heads_kv.max(1),
+                    geom.head_dim.max(1),
+                    None,
+                    lock_pages,
+                )
+            })();
+            return Some(res);
+        }
+
+        #[cfg(feature = "jero-arch-whisper")]
+        if let Some(res) = crate::memory::estimate_audio_recipe_raw_bytes(metadata, n_ctx) {
+            let alloc = res.and_then(|raw_bytes| {
+                let total_elements = raw_bytes.div_ceil(size_of::<f32>()).max(1);
+                let aligned_bytes = align_up(total_elements * size_of::<f32>(), page_size);
+                let layout = ArenaLayout {
+                    num_blocks: n_ctx.div_ceil(KV_BLOCK_SIZE),
+                    elements_per_token: 0,
+                    elements_per_block: 0,
+                    total_elements,
+                    aligned_bytes,
+                };
+                Self::allocate_locked_arena(
+                    layout,
+                    n_ctx,
+                    metadata.layer_count().max(1),
+                    metadata.head_count_kv().max(1),
+                    metadata.key_length().unwrap_or(64).max(1),
+                    None,
+                    lock_pages,
+                )
+            });
+            return Some(alloc);
+        }
+
+        let _ = (arch, page_size, n_ctx, lock_pages);
+        None
+    }
+
     fn try_allocate_recurrent_or_hybrid(
         metadata: &ModelMetadata,
         n_ctx: usize,
         lock_pages: bool,
     ) -> Option<Result<Self, K3Error>> {
+        if let Some(res) = Self::try_allocate_dory_variant_or_audio(metadata, n_ctx, lock_pages) {
+            return Some(res);
+        }
         let arch = metadata.architecture();
         let page_size = system_page_size();
         if crate::memory::is_pure_recurrent_arch(arch) {
@@ -1092,5 +1223,97 @@ mod tests {
         let locked =
             SingleSlotKvArena::with_dimensions_mlock(2, 2, 8, 16, true).expect("locked arena");
         assert!(locked.is_locked());
+    }
+
+    #[test]
+    fn test_m11_m13_kv_arena_sizing_dory2_zero_kv_hybrid_and_audio() {
+        use jero_core::GgufValue;
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+
+        // Zero-KV recipes allocate zero bytes.
+        for arch in ["molmo3", "tiny-voca"] {
+            let bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &[], &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse zero-kv gguf");
+            let arena =
+                SingleSlotKvArena::from_gguf_with_mlock(&gguf, 16, false).expect("zero-kv arena");
+            assert_eq!(arena.aligned_bytes(), 0);
+            assert_eq!(arena.total_elements(), 0);
+        }
+
+        // Dory2 allocates combined inline attention KV + per-virtual-'M' GDP state.
+        let d2_bytes = create_synthetic_gguf_v3_with_kvs(
+            "dory2",
+            32,
+            &[
+                ("dory2.block_count", GgufValue::Uint32(4)),
+                ("dory2.input_layer_count", GgufValue::Uint32(1)),
+                ("dory2.recurrent_layer_count", GgufValue::Uint32(2)),
+                ("dory2.output_layer_count", GgufValue::Uint32(1)),
+                ("dory2.num_loops", GgufValue::Uint32(2)),
+                (
+                    "dory2.recurrent_kv_cache_mode",
+                    GgufValue::String("last_loop"),
+                ),
+                ("dory2.layer_pattern", GgufValue::String("MM**")),
+                ("dory2.embedding_length", GgufValue::Uint32(64)),
+                ("dory2.feed_forward_length", GgufValue::Uint32(128)),
+                ("dory2.attention.head_count", GgufValue::Uint32(4)),
+                ("dory2.attention.head_count_kv", GgufValue::Uint32(2)),
+                ("dory2.attention.key_length", GgufValue::Uint32(16)),
+                ("dory2.attention.value_length", GgufValue::Uint32(16)),
+                ("dory2.ssm.conv_kernel", GgufValue::Uint32(4)),
+                ("dory2.ssm.inner_size", GgufValue::Uint32(64)),
+                ("dory2.ssm.state_size", GgufValue::Uint32(8)),
+                ("dory2.ssm.time_step_rank", GgufValue::Uint32(8)),
+                ("dory2.ssm.group_count", GgufValue::Uint32(2)),
+                ("dory2.ssm.householder_count", GgufValue::Uint32(2)),
+                ("dory2.loop_conditioning.hidden_size", GgufValue::Uint32(16)),
+                ("dory2.loop_adapter_rank", GgufValue::Uint32(16)),
+                ("dory2.context_length", GgufValue::Uint32(64)),
+            ],
+            &[],
+        );
+        let d2_gguf = GgufFile::parse(&d2_bytes).expect("parse dory2 gguf");
+        let d2_arena =
+            SingleSlotKvArena::from_gguf_with_mlock(&d2_gguf, 16, false).expect("dory2 arena");
+        #[cfg(feature = "jero-arch-dory")]
+        {
+            let expected_raw =
+                crate::memory::estimate_dory2_kv_cache_bytes_from_gguf(&d2_gguf, 16, None, None)
+                    .expect("dory2 expected bytes");
+            assert_eq!(d2_arena.total_elements() * size_of::<f32>(), expected_raw);
+        }
+        assert!(d2_arena.aligned_bytes() >= d2_arena.total_elements() * size_of::<f32>());
+
+        // Hybrid SSM + audio architectures allocate positive bounded arenas.
+        for arch in ["falcon-h1", "zaya1", "qwen3next", "kimi_linear", "moshi"] {
+            let mut kvs = vec![
+                (format!("{arch}.block_count"), GgufValue::Uint32(2)),
+                (format!("{arch}.embedding_length"), GgufValue::Uint32(32)),
+                (format!("{arch}.attention.head_count"), GgufValue::Uint32(2)),
+                (
+                    format!("{arch}.attention.head_count_kv"),
+                    GgufValue::Uint32(1),
+                ),
+                (
+                    format!("{arch}.attention.key_length"),
+                    GgufValue::Uint32(16),
+                ),
+                (format!("{arch}.context_length"), GgufValue::Uint32(64)),
+            ];
+            if arch == "falcon-h1" {
+                kvs.push((format!("{arch}.ssm.inner_size"), GgufValue::Uint32(64)));
+                kvs.push((format!("{arch}.ssm.state_size"), GgufValue::Uint32(16)));
+                kvs.push((format!("{arch}.ssm.time_step_rank"), GgufValue::Uint32(4)));
+                kvs.push((format!("{arch}.ssm.group_count"), GgufValue::Uint32(2)));
+            }
+            let kv_refs: Vec<(&str, GgufValue<'_>)> =
+                kvs.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+            let bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &kv_refs, &[]);
+            let gguf = GgufFile::parse(&bytes).expect("parse gguf");
+            let arena = SingleSlotKvArena::from_gguf_with_mlock(&gguf, 16, false)
+                .unwrap_or_else(|e| panic!("{arch} arena failed: {e}"));
+            assert!(arena.total_elements() > 0, "{arch} arena must be non-empty");
+        }
     }
 }

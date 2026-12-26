@@ -123,39 +123,54 @@ fn infer_embedding_dim_from_tensors(tensors: &[TensorDescriptor]) -> usize {
     0
 }
 
+fn infer_layer_indices(tensors: &[TensorDescriptor]) -> Vec<usize> {
+    let mut indices = std::collections::BTreeSet::new();
+    for tensor in tensors {
+        if let Some(rest) = tensor.name().strip_prefix("blk.")
+            && let Some((idx_str, _)) = rest.split_once('.')
+            && let Ok(idx) = idx_str.parse::<usize>()
+        {
+            indices.insert(idx);
+        }
+    }
+    indices.into_iter().collect()
+}
+
 fn infer_ffn_dim_from_tensors(tensors: &[TensorDescriptor], embedding_dim: usize) -> usize {
-    for gate_name in [
-        "blk.0.ffn_gate.weight",
-        "blk.0.ffn_up.weight",
-        "blk.0.ffn_gate.0.weight",
-    ] {
-        if let Some(desc) = find_tensor(tensors, gate_name)
-            && desc.shape().len() == 2
+    for layer in infer_layer_indices(tensors) {
+        for suffix in ["ffn_gate.weight", "ffn_up.weight", "ffn_gate.0.weight"] {
+            let name = format!("blk.{layer}.{suffix}");
+            if let Some(desc) = find_tensor(tensors, &name)
+                && desc.shape().len() == 2
+                && (embedding_dim == 0 || desc.shape()[0] == embedding_dim)
+                && desc.shape()[1] > 0
+            {
+                return desc.shape()[1];
+            }
+        }
+        let exps_name = format!("blk.{layer}.ffn_gate_exps.weight");
+        if let Some(desc) = find_tensor(tensors, &exps_name)
+            && desc.shape().len() >= 2
             && (embedding_dim == 0 || desc.shape()[0] == embedding_dim)
             && desc.shape()[1] > 0
         {
             return desc.shape()[1];
         }
-    }
-    if let Some(desc) = find_tensor(tensors, "blk.0.ffn_gate_exps.weight")
-        && desc.shape().len() >= 2
-        && (embedding_dim == 0 || desc.shape()[0] == embedding_dim)
-        && desc.shape()[1] > 0
-    {
-        return desc.shape()[1];
-    }
-    if let Some(desc) = find_tensor(tensors, "blk.0.ffn_gate_up.weight")
-        && desc.shape().len() == 2
-        && (embedding_dim == 0 || desc.shape()[0] == embedding_dim)
-        && desc.shape()[1] >= 2
-    {
-        return desc.shape()[1] / 2;
-    }
-    if let Some(desc) = find_tensor(tensors, "blk.0.ffn_down.weight")
-        && desc.shape().len() == 2
-        && desc.shape()[0] > 0
-    {
-        return desc.shape()[0];
+        let gate_up_name = format!("blk.{layer}.ffn_gate_up.weight");
+        if let Some(desc) = find_tensor(tensors, &gate_up_name)
+            && desc.shape().len() == 2
+            && (embedding_dim == 0 || desc.shape()[0] == embedding_dim)
+            && desc.shape()[1] >= 2
+        {
+            return desc.shape()[1] / 2;
+        }
+        let down_name = format!("blk.{layer}.ffn_down.weight");
+        if let Some(desc) = find_tensor(tensors, &down_name)
+            && desc.shape().len() == 2
+            && desc.shape()[0] > 0
+        {
+            return desc.shape()[0];
+        }
     }
     0
 }
@@ -169,23 +184,35 @@ fn infer_key_length_from_tensors(
     if embedding_dim == 0 {
         return None;
     }
-    if head_count_kv > 0
-        && let Some(k_desc) = find_tensor(tensors, "blk.0.attn_k.weight")
-        && k_desc.shape().len() == 2
-        && k_desc.shape()[0] == embedding_dim
-        && k_desc.shape()[1] > 0
-        && k_desc.shape()[1] % head_count_kv == 0
-    {
-        return Some(k_desc.shape()[1] / head_count_kv);
-    }
-    if head_count > 0
-        && let Some(q_desc) = find_tensor(tensors, "blk.0.attn_q.weight")
-        && q_desc.shape().len() == 2
-        && q_desc.shape()[0] == embedding_dim
-        && q_desc.shape()[1] > 0
-        && q_desc.shape()[1] % head_count == 0
-    {
-        return Some(q_desc.shape()[1] / head_count);
+    for layer in infer_layer_indices(tensors) {
+        // Skip hybrid recurrent/SSM/GDP layers (e.g. dory2 blk.0 GDP attn_k has width m * key_dim).
+        let ssm_out = format!("blk.{layer}.ssm_out.weight");
+        let ssm_a = format!("blk.{layer}.ssm_a");
+        if find_tensor(tensors, &ssm_out).is_some() || find_tensor(tensors, &ssm_a).is_some() {
+            continue;
+        }
+        if head_count_kv > 0 {
+            let k_name = format!("blk.{layer}.attn_k.weight");
+            if let Some(k_desc) = find_tensor(tensors, &k_name)
+                && k_desc.shape().len() == 2
+                && k_desc.shape()[0] == embedding_dim
+                && k_desc.shape()[1] > 0
+                && k_desc.shape()[1] % head_count_kv == 0
+            {
+                return Some(k_desc.shape()[1] / head_count_kv);
+            }
+        }
+        if head_count > 0 {
+            let q_name = format!("blk.{layer}.attn_q.weight");
+            if let Some(q_desc) = find_tensor(tensors, &q_name)
+                && q_desc.shape().len() == 2
+                && q_desc.shape()[0] == embedding_dim
+                && q_desc.shape()[1] > 0
+                && q_desc.shape()[1] % head_count == 0
+            {
+                return Some(q_desc.shape()[1] / head_count);
+            }
+        }
     }
     None
 }
@@ -229,11 +256,17 @@ impl GgufHyperparams {
             head_count
         };
 
-        let tensor_key_len =
-            infer_key_length_from_tensors(tensors, embedding_length, head_count, head_count_kv);
-        let key_length = tensor_key_len.unwrap_or_else(|| {
+        let meta_key_len = metadata.key_length().filter(|&v| v > 0);
+        let tensor_key_len = if meta_key_len.is_some() {
+            None
+        } else {
+            infer_key_length_from_tensors(tensors, embedding_length, head_count, head_count_kv)
+        };
+        let key_length = meta_key_len.or(tensor_key_len).unwrap_or_else(|| {
             if arch == "dory" && embedding_length == 2560 && head_count == 16 {
                 256
+            } else if arch == "dory2" && embedding_length == 3072 && head_count == 24 {
+                128
             } else if embedding_length > 0 && head_count > 0 {
                 embedding_length / head_count
             } else {
@@ -251,7 +284,7 @@ impl GgufHyperparams {
             .rope_dimension_count()
             .and_then(|v| u32::try_from(v).ok());
         let value_length = metadata.value_length().and_then(|v| u32::try_from(v).ok());
-        let explicit_key_length = metadata.key_length().or(tensor_key_len);
+        let explicit_key_length = meta_key_len.or(tensor_key_len);
         let key_length = explicit_key_length.unwrap_or(key_length);
 
         Self {
@@ -476,6 +509,92 @@ impl GgufHyperparams {
     }
 }
 
+/// Returns `true` when `architecture` belongs to the `Dory` looped family (`"dory"` or `"dory2"`).
+#[must_use]
+pub const fn is_dory_family(architecture: &str) -> bool {
+    matches!(architecture.as_bytes(), b"dory" | b"dory2")
+}
+
+/// Applies runtime recurrent loop count (`1..=4`) and KV cache mode (`"per_loop"` / `"last_loop"`)
+/// overrides to a parsed `dory` or `dory2` [`GgufFile`] recipe.
+///
+/// Returns `Ok(None)` for non-`dory` / non-`dory2` architectures.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] if `loop_override` is outside `1..=4`, `mode_override`
+/// is invalid, or the underlying `dory` / `dory2` GGUF metadata fails validation.
+pub fn apply_dory_runtime_overrides_gguf(
+    gguf: &GgufFile<'_>,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<Option<Box<dyn ArchRecipe>>, K3Error> {
+    let arch = gguf.metadata().architecture();
+    if let Some(loops) = loop_override
+        && (loops == 0 || loops > 4)
+    {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!("{arch}.num_loops override must be in 1..=4, got {loops}"),
+        });
+    }
+    #[cfg(feature = "jero-arch-dory")]
+    {
+        if arch == "dory" {
+            let mut recipe = jero_arch_dory::DoryRecipe::from_gguf(gguf)?;
+            if let Some(loops) = loop_override {
+                recipe = recipe.with_loops(loops)?;
+            }
+            if let Some(raw_mode) = mode_override {
+                let mode = jero_core::DoryKvCacheMode::parse_mode(raw_mode)?;
+                recipe.kv_cache_mode = match mode {
+                    jero_core::DoryKvCacheMode::PerLoop => jero_arch_dory::DoryKvCacheMode::PerLoop,
+                    jero_core::DoryKvCacheMode::LastLoop => {
+                        jero_arch_dory::DoryKvCacheMode::LastLoop
+                    }
+                };
+            }
+            return Ok(Some(Box::new(recipe)));
+        }
+        if arch == "dory2" {
+            let mut recipe = jero_arch_dory::Dory2Recipe::from_gguf(gguf)?;
+            if let Some(loops) = loop_override {
+                recipe = recipe.with_loops(loops)?;
+            }
+            if let Some(raw_mode) = mode_override {
+                recipe.kv_cache_mode = jero_arch_dory::Dory2Recipe::parse_kv_cache_mode(raw_mode)?;
+            }
+            return Ok(Some(Box::new(recipe)));
+        }
+    }
+    let _ = (gguf, mode_override);
+    Ok(None)
+}
+
+/// Instantiates a boxed [`ArchRecipe`] from a [`GgufFile`] while honoring
+/// [`jero_core::TuningProfile::recurrent_loops`] (`1..=4`) and
+/// [`jero_core::TuningProfile::recurrent_kv_cache_mode`] (`"per_loop"` / `"last_loop"`) for
+/// `dory` and `dory2` models.
+///
+/// # Errors
+///
+/// Returns [`K3Error::CapabilityMismatch`] if an override is out of range or invalid.
+pub fn instantiate_recipe_from_gguf_with_tuning(
+    gguf: &GgufFile<'_>,
+    tuning: &jero_core::TuningProfile,
+) -> Result<Option<Box<dyn ArchRecipe>>, K3Error> {
+    if is_dory_family(gguf.metadata().architecture())
+        && (tuning.recurrent_loops.is_some() || tuning.recurrent_kv_cache_mode.is_some())
+    {
+        return apply_dory_runtime_overrides_gguf(
+            gguf,
+            tuning.recurrent_loops,
+            tuning.recurrent_kv_cache_mode.as_deref(),
+        );
+    }
+    Ok(RecipeRegistry::instantiate_recipe_from_gguf(gguf))
+}
+
 /// In-process compile-time registry mapping GGUF `general.architecture` strings
 /// to compiled [`ArchRecipe`] implementations (ADR-023, ADR-024).
 #[derive(Debug, Clone, Copy, Default)]
@@ -535,6 +654,36 @@ impl RecipeRegistry {
                     crate::qwen_deepseek::Qwen4ExpRecipe::new();
                 Some(&QWEN4EXP)
             }
+            "qwen3next" => {
+                static QWEN3NEXT: crate::qwen_deepseek::Qwen3NextRecipe =
+                    crate::qwen_deepseek::Qwen3NextRecipe::new();
+                Some(&QWEN3NEXT)
+            }
+            "kimi_linear" => {
+                static KIMI_LINEAR: crate::qwen_deepseek::KimiLinearRecipe =
+                    crate::qwen_deepseek::KimiLinearRecipe::new();
+                Some(&KIMI_LINEAR)
+            }
+            "kimi_k3" => {
+                static KIMI_K3: crate::qwen_deepseek::KimiLinearRecipe =
+                    crate::qwen_deepseek::KimiLinearRecipe::new_kimi_k3();
+                Some(&KIMI_K3)
+            }
+            "bailingmoe3" => {
+                static BAILINGMOE3: crate::qwen_deepseek::BailingMoe3Recipe =
+                    crate::qwen_deepseek::BailingMoe3Recipe::new();
+                Some(&BAILINGMOE3)
+            }
+            "step35" => {
+                static STEP35: crate::qwen_deepseek::Step35Recipe =
+                    crate::qwen_deepseek::Step35Recipe::new();
+                Some(&STEP35)
+            }
+            "clover_moe" => {
+                static CLOVER_MOE: crate::qwen_deepseek::CloverMoeRecipe =
+                    crate::qwen_deepseek::CloverMoeRecipe::new();
+                Some(&CLOVER_MOE)
+            }
             _ => None,
         }
     }
@@ -559,13 +708,8 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-llama")]
-        if architecture == "llama" || architecture == "qwen2" {
-            static LLAMA: jero_arch_llama::LlamaRecipe = jero_arch_llama::LlamaRecipe::new();
-            return Some(&LLAMA);
-        } else if architecture == "llama4" {
-            static LLAMA4: jero_arch_llama::LlamaRecipe =
-                jero_arch_llama::LlamaRecipe::new_llama4();
-            return Some(&LLAMA4);
+        if let Some(recipe) = Self::find_llama_group_recipe(architecture) {
+            return Some(recipe);
         }
 
         #[cfg(feature = "jero-arch-mistral")]
@@ -573,10 +717,18 @@ impl RecipeRegistry {
             static MISTRAL: jero_arch_mistral::MistralRecipe =
                 jero_arch_mistral::MistralRecipe::new();
             return Some(&MISTRAL);
+        } else if architecture == "mistral4" {
+            static MISTRAL4: jero_arch_mistral::MistralRecipe =
+                jero_arch_mistral::MistralRecipe::new_mistral4();
+            return Some(&MISTRAL4);
         } else if architecture == "mixtral" {
             static MIXTRAL: jero_arch_mistral::MistralRecipe =
                 jero_arch_mistral::MistralRecipe::new_mixtral();
             return Some(&MIXTRAL);
+        } else if architecture == "sensenova_u1" {
+            static SENSENOVA_U1: jero_arch_mistral::MistralRecipe =
+                jero_arch_mistral::MistralRecipe::new_sensenova_u1();
+            return Some(&SENSENOVA_U1);
         }
 
         #[cfg(feature = "jero-arch-phi3")]
@@ -635,13 +787,15 @@ impl RecipeRegistry {
             static SIGLIP: jero_arch_vision::SiglipVisionRecipe =
                 jero_arch_vision::SiglipVisionRecipe::new();
             return Some(&SIGLIP);
+        } else if architecture == "molmo3" {
+            static MOLMO3: std::sync::LazyLock<jero_arch_vision::Molmo3VisionRecipe> =
+                std::sync::LazyLock::new(jero_arch_vision::Molmo3VisionRecipe::new);
+            return Some(std::sync::LazyLock::force(&MOLMO3));
         }
 
         #[cfg(feature = "jero-arch-whisper")]
-        if architecture == "whisper" {
-            static WHISPER: jero_arch_whisper::WhisperRecipe =
-                jero_arch_whisper::WhisperRecipe::new();
-            return Some(&WHISPER);
+        if let Some(recipe) = Self::find_whisper_audio_recipe(architecture) {
+            return Some(recipe);
         }
 
         #[cfg(feature = "jero-arch-speech")]
@@ -720,12 +874,129 @@ impl RecipeRegistry {
         None
     }
 
+    #[cfg(feature = "jero-arch-llama")]
+    fn find_llama_group_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
+        match architecture {
+            "llama" | "qwen2" => {
+                static LLAMA: jero_arch_llama::LlamaRecipe = jero_arch_llama::LlamaRecipe::new();
+                Some(&LLAMA)
+            }
+            "llama4" => {
+                static LLAMA4: jero_arch_llama::LlamaRecipe =
+                    jero_arch_llama::LlamaRecipe::new_llama4();
+                Some(&LLAMA4)
+            }
+            "apertus" => {
+                static APERTUS: std::sync::LazyLock<jero_arch_llama::ApertusRecipe> =
+                    std::sync::LazyLock::new(jero_arch_llama::ApertusRecipe::new);
+                Some(std::sync::LazyLock::force(&APERTUS))
+            }
+            "mellum" => {
+                static MELLUM: jero_arch_llama::MellumRecipe = jero_arch_llama::MellumRecipe::new();
+                Some(&MELLUM)
+            }
+            "laguna" => {
+                static LAGUNA: jero_arch_llama::LagunaRecipe = jero_arch_llama::LagunaRecipe::new();
+                Some(&LAGUNA)
+            }
+            "k2-horizon" => {
+                static K2_HORIZON: jero_arch_llama::K2HorizonRecipe =
+                    jero_arch_llama::K2HorizonRecipe::new();
+                Some(&K2_HORIZON)
+            }
+            "beam" => {
+                static BEAM: jero_arch_llama::BeamRecipe = jero_arch_llama::BeamRecipe::new();
+                Some(&BEAM)
+            }
+            "ergo" => {
+                static ERGO: jero_arch_llama::ErgoRecipe = jero_arch_llama::ErgoRecipe::new();
+                Some(&ERGO)
+            }
+            "bienenelfe1" => {
+                static BIENENELFE1: jero_arch_llama::Bienenelfe1Recipe =
+                    jero_arch_llama::Bienenelfe1Recipe::new();
+                Some(&BIENENELFE1)
+            }
+            "kolibri1" => {
+                static KOLIBRI1: jero_arch_llama::Kolibri1Recipe =
+                    jero_arch_llama::Kolibri1Recipe::new();
+                Some(&KOLIBRI1)
+            }
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jero-arch-whisper")]
+    fn find_whisper_audio_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
+        match architecture {
+            "whisper" => {
+                static WHISPER: jero_arch_whisper::WhisperRecipe =
+                    jero_arch_whisper::WhisperRecipe::new();
+                Some(&WHISPER)
+            }
+            "qwen3tts" => {
+                static QWEN3TTS: std::sync::LazyLock<jero_arch_whisper::Qwen3TtsRecipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::Qwen3TtsRecipe::default);
+                Some(std::sync::LazyLock::force(&QWEN3TTS))
+            }
+            "pockettts" => {
+                static POCKETTTS: std::sync::LazyLock<jero_arch_whisper::PocketTtsRecipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::PocketTtsRecipe::default);
+                Some(std::sync::LazyLock::force(&POCKETTTS))
+            }
+            "moshi" => {
+                static MOSHI: std::sync::LazyLock<jero_arch_whisper::MoshiRecipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::MoshiRecipe::default);
+                Some(std::sync::LazyLock::force(&MOSHI))
+            }
+            "zonos3" => {
+                static ZONOS3: std::sync::LazyLock<jero_arch_whisper::Zonos3Recipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::Zonos3Recipe::default);
+                Some(std::sync::LazyLock::force(&ZONOS3))
+            }
+            "tiny-voca" => {
+                static TINY_VOCA: std::sync::LazyLock<jero_arch_whisper::TinyVocaRecipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::TinyVocaRecipe::default);
+                Some(std::sync::LazyLock::force(&TINY_VOCA))
+            }
+            "cohere_asr_v2" => {
+                static COHERE_ASR_V2: std::sync::LazyLock<jero_arch_whisper::CohereAsrV2Recipe> =
+                    std::sync::LazyLock::new(jero_arch_whisper::CohereAsrV2Recipe::default);
+                Some(std::sync::LazyLock::force(&COHERE_ASR_V2))
+            }
+            "clef" => {
+                static CLEF: jero_arch_whisper::ClefRecipe = jero_arch_whisper::ClefRecipe::new();
+                Some(&CLEF)
+            }
+            "clef_omni" => {
+                static CLEF_OMNI: jero_arch_whisper::ClefRecipe =
+                    jero_arch_whisper::ClefRecipe::new_omni();
+                Some(&CLEF_OMNI)
+            }
+            _ => None,
+        }
+    }
+
     #[cfg(feature = "jero-arch-dory")]
     fn find_dory_group_recipe(architecture: &str) -> Option<&'static dyn ArchRecipe> {
         match architecture {
             "dory" => {
                 static DORY: jero_arch_dory::DoryRecipe = jero_arch_dory::DoryRecipe::new();
                 Some(&DORY)
+            }
+            "dory2" => {
+                static DORY2: jero_arch_dory::Dory2Recipe = jero_arch_dory::Dory2Recipe::new();
+                Some(&DORY2)
+            }
+            "ricursive" => {
+                static RICURSIVE: jero_arch_dory::RicursiveRecipe =
+                    jero_arch_dory::RicursiveRecipe::new();
+                Some(&RICURSIVE)
+            }
+            "domynedge" => {
+                static DOMYNEDGE: jero_arch_dory::DomynEdgeRecipe =
+                    jero_arch_dory::DomynEdgeRecipe::new();
+                Some(&DOMYNEDGE)
             }
             "inkling2" => {
                 static INKLING2: jero_arch_dory::Inkling2Recipe =
@@ -751,6 +1022,10 @@ impl RecipeRegistry {
             "gemma3" | "gemma3_text" => {
                 static GEMMA3: crate::gemma::GemmaRecipe = crate::gemma::GemmaRecipe::new_gemma3();
                 Some(&GEMMA3)
+            }
+            "gemma3n" => {
+                static GEMMA3N: crate::gemma::Gemma3nRecipe = crate::gemma::Gemma3nRecipe::new();
+                Some(&GEMMA3N)
             }
             "gemma4" => {
                 static GEMMA4: crate::gemma::Gemma4Recipe = crate::gemma::Gemma4Recipe::new();
@@ -926,6 +1201,25 @@ impl RecipeRegistry {
                     std::sync::LazyLock::new(crate::ssm::NemotronHRecipe::new_moe);
                 Some(std::sync::LazyLock::force(&NEMOTRON_H_MOE))
             }
+            "falcon-h1" => {
+                static FALCON_H1: crate::ssm::FalconH1Recipe = crate::ssm::FalconH1Recipe::new();
+                Some(&FALCON_H1)
+            }
+            "zaya1" => {
+                static ZAYA1: std::sync::LazyLock<crate::ssm::Zaya1Recipe> =
+                    std::sync::LazyLock::new(crate::ssm::Zaya1Recipe::new);
+                Some(std::sync::LazyLock::force(&ZAYA1))
+            }
+            "metis16" => {
+                static METIS16: std::sync::LazyLock<crate::ssm::Metis16Recipe> =
+                    std::sync::LazyLock::new(crate::ssm::Metis16Recipe::new);
+                Some(std::sync::LazyLock::force(&METIS16))
+            }
+            "plamo2" => {
+                static PLAMO2: std::sync::LazyLock<crate::ssm::Plamo2Recipe> =
+                    std::sync::LazyLock::new(crate::ssm::Plamo2Recipe::new);
+                Some(std::sync::LazyLock::force(&PLAMO2))
+            }
             _ => None,
         }
     }
@@ -937,6 +1231,22 @@ impl RecipeRegistry {
         "llama",
         #[cfg(feature = "jero-arch-llama")]
         "llama4",
+        #[cfg(feature = "jero-arch-llama")]
+        "apertus",
+        #[cfg(feature = "jero-arch-llama")]
+        "mellum",
+        #[cfg(feature = "jero-arch-llama")]
+        "laguna",
+        #[cfg(feature = "jero-arch-llama")]
+        "k2-horizon",
+        #[cfg(feature = "jero-arch-llama")]
+        "beam",
+        #[cfg(feature = "jero-arch-llama")]
+        "ergo",
+        #[cfg(feature = "jero-arch-llama")]
+        "bienenelfe1",
+        #[cfg(feature = "jero-arch-llama")]
+        "kolibri1",
         #[cfg(any(feature = "jero-arch-qwen", feature = "jero-arch-llama"))]
         "qwen2",
         #[cfg(feature = "jero-arch-qwen")]
@@ -957,6 +1267,18 @@ impl RecipeRegistry {
         "flint",
         #[cfg(feature = "jero-arch-qwen")]
         "qwen4exp",
+        #[cfg(feature = "jero-arch-qwen")]
+        "qwen3next",
+        #[cfg(feature = "jero-arch-qwen")]
+        "kimi_linear",
+        #[cfg(feature = "jero-arch-qwen")]
+        "kimi_k3",
+        #[cfg(feature = "jero-arch-qwen")]
+        "bailingmoe3",
+        #[cfg(feature = "jero-arch-qwen")]
+        "step35",
+        #[cfg(feature = "jero-arch-qwen")]
+        "clover_moe",
         #[cfg(feature = "jero-arch-ssm")]
         "mamba",
         #[cfg(feature = "jero-arch-ssm")]
@@ -982,13 +1304,25 @@ impl RecipeRegistry {
         #[cfg(feature = "jero-arch-ssm")]
         "nemotron_h_moe",
         #[cfg(feature = "jero-arch-ssm")]
+        "falcon-h1",
+        #[cfg(feature = "jero-arch-ssm")]
+        "zaya1",
+        #[cfg(feature = "jero-arch-ssm")]
+        "metis16",
+        #[cfg(feature = "jero-arch-ssm")]
+        "plamo2",
+        #[cfg(feature = "jero-arch-ssm")]
         "granite",
         #[cfg(feature = "jero-arch-mistral")]
         "mistral",
         #[cfg(feature = "jero-arch-mistral")]
         "mistral3",
         #[cfg(feature = "jero-arch-mistral")]
+        "mistral4",
+        #[cfg(feature = "jero-arch-mistral")]
         "mixtral",
+        #[cfg(feature = "jero-arch-mistral")]
+        "sensenova_u1",
         #[cfg(feature = "jero-arch-phi3")]
         "phi3",
         #[cfg(feature = "jero-arch-phi3")]
@@ -1002,6 +1336,12 @@ impl RecipeRegistry {
         #[cfg(feature = "jero-arch-dory")]
         "dory",
         #[cfg(feature = "jero-arch-dory")]
+        "dory2",
+        #[cfg(feature = "jero-arch-dory")]
+        "ricursive",
+        #[cfg(feature = "jero-arch-dory")]
+        "domynedge",
+        #[cfg(feature = "jero-arch-dory")]
         "inkling2",
         #[cfg(feature = "jero-arch-dory")]
         "inkling2_loop",
@@ -1011,6 +1351,8 @@ impl RecipeRegistry {
         "gemma3",
         #[cfg(feature = "jero-arch-gemma")]
         "gemma3_text",
+        #[cfg(feature = "jero-arch-gemma")]
+        "gemma3n",
         #[cfg(feature = "jero-arch-gemma")]
         "gemma4",
         #[cfg(feature = "jero-arch-gemma")]
@@ -1051,8 +1393,26 @@ impl RecipeRegistry {
         "clip",
         #[cfg(feature = "jero-arch-vision")]
         "siglip",
+        #[cfg(feature = "jero-arch-vision")]
+        "molmo3",
         #[cfg(feature = "jero-arch-whisper")]
         "whisper",
+        #[cfg(feature = "jero-arch-whisper")]
+        "qwen3tts",
+        #[cfg(feature = "jero-arch-whisper")]
+        "pockettts",
+        #[cfg(feature = "jero-arch-whisper")]
+        "moshi",
+        #[cfg(feature = "jero-arch-whisper")]
+        "zonos3",
+        #[cfg(feature = "jero-arch-whisper")]
+        "tiny-voca",
+        #[cfg(feature = "jero-arch-whisper")]
+        "cohere_asr_v2",
+        #[cfg(feature = "jero-arch-whisper")]
+        "clef",
+        #[cfg(feature = "jero-arch-whisper")]
+        "clef_omni",
     ];
 
     /// Returns a list of architecture identifiers compiled into the current binary.
@@ -1166,24 +1526,36 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-llama")]
+        if let Some(recipe) = Self::hydrate_llama_variant_recipe(arch, metadata) {
+            return Some(recipe);
+        }
+
+        #[cfg(feature = "jero-arch-llama")]
         if let Some(recipe) = Self::hydrate_llama_recipe(params) {
             return Some(Box::new(recipe));
         }
 
         #[cfg(feature = "jero-arch-mistral")]
-        if matches!(arch, "mistral" | "mistral3" | "mixtral")
-            || (arch == "llama" && params.expert_count.unwrap_or(0) > 0)
+        if matches!(
+            arch,
+            "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+        ) || (arch == "llama" && params.expert_count.unwrap_or(0) > 0)
         {
-            let mut recipe =
-                if arch == "mixtral" || (arch == "llama" && params.expert_count.unwrap_or(0) > 0) {
+            let mut recipe = match arch {
+                "mixtral" => jero_arch_mistral::MistralRecipe::new_mixtral(),
+                "mistral4" => jero_arch_mistral::MistralRecipe::new_mistral4(),
+                "sensenova_u1" => jero_arch_mistral::MistralRecipe::new_sensenova_u1(),
+                "llama" if params.expert_count.unwrap_or(0) > 0 => {
                     jero_arch_mistral::MistralRecipe::new_mixtral()
-                } else {
+                }
+                _ => {
                     let mut r = jero_arch_mistral::MistralRecipe::new();
                     if arch == "mistral3" {
                         r.architecture = "mistral3";
                     }
                     r
-                };
+                }
+            };
             if params.block_count > 0 {
                 recipe.num_layers = params.block_count;
             }
@@ -1430,8 +1802,44 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-dory")]
+        if arch == "dory2" {
+            let recipe = match metadata {
+                Some(meta) => jero_arch_dory::Dory2Recipe::from_metadata(meta).ok()?,
+                None => jero_arch_dory::Dory2Recipe::new(),
+            };
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-dory")]
+        if arch == "ricursive" {
+            let recipe = match metadata {
+                Some(meta) => jero_arch_dory::RicursiveRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_dory::RicursiveRecipe::new(),
+            };
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-dory")]
+        if arch == "domynedge" {
+            let recipe = match metadata {
+                Some(meta) => jero_arch_dory::DomynEdgeRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_dory::DomynEdgeRecipe::new(),
+            };
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-dory")]
         if matches!(arch, "inkling2" | "inkling2_loop") {
             return Some(Self::hydrate_inkling2_recipe(params, metadata));
+        }
+
+        #[cfg(feature = "jero-arch-gemma")]
+        if arch == "gemma3n" {
+            let recipe = match metadata {
+                Some(meta) => crate::gemma::Gemma3nRecipe::from_metadata(meta).ok()?,
+                None => crate::gemma::Gemma3nRecipe::new(),
+            };
+            return Some(Box::new(recipe));
         }
 
         #[cfg(feature = "jero-arch-gemma")]
@@ -1670,16 +2078,30 @@ impl RecipeRegistry {
                 jero_arch_vision::SiglipVisionRecipe::new,
                 jero_arch_vision::SiglipVisionRecipe::from_metadata,
             )));
+        } else if arch == "molmo3" {
+            let mut recipe = jero_arch_vision::Molmo3VisionRecipe::new();
+            let img_size = recipe.image_size;
+            let patch_size = recipe.patch_size;
+            if params.block_count > 0
+                && params.embedding_length > 0
+                && params.feed_forward_length > 0
+                && params.head_count > 0
+            {
+                recipe = recipe.with_dims(
+                    img_size,
+                    patch_size,
+                    params.block_count,
+                    params.embedding_length,
+                    params.feed_forward_length,
+                    params.head_count,
+                );
+            }
+            return Some(Box::new(recipe));
         }
 
         #[cfg(feature = "jero-arch-whisper")]
-        if arch == "whisper" {
-            if let Some(meta) = metadata
-                && let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_metadata(meta)
-            {
-                return Some(Box::new(recipe));
-            }
-            return Some(Box::new(jero_arch_whisper::WhisperRecipe::new()));
+        if let Some(recipe) = Self::hydrate_whisper_audio_recipe(arch, metadata) {
+            return Some(recipe);
         }
 
         let _ = (arch, metadata);
@@ -2049,6 +2471,7 @@ impl RecipeRegistry {
     }
 
     #[cfg(feature = "jero-arch-qwen")]
+    #[allow(clippy::too_many_lines)]
     fn hydrate_qwen_deepseek_recipe(
         params: &GgufHyperparams,
         metadata: Option<&ModelMetadata>,
@@ -2118,6 +2541,44 @@ impl RecipeRegistry {
             "minicpm5_moe" => Some(Self::hydrate_minicpm5_moe_recipe(params, metadata, None)),
             "flint" => Some(Self::hydrate_flint_recipe(params, metadata, None)),
             "qwen4exp" => Some(Self::hydrate_qwen4exp_recipe(params, metadata, None)),
+            "qwen3next" => match metadata {
+                Some(meta) => crate::qwen_deepseek::Qwen3NextRecipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(crate::qwen_deepseek::Qwen3NextRecipe::new())),
+            },
+            "kimi_linear" => match metadata {
+                Some(meta) => crate::qwen_deepseek::KimiLinearRecipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(crate::qwen_deepseek::KimiLinearRecipe::new())),
+            },
+            "kimi_k3" => match metadata {
+                Some(meta) => crate::qwen_deepseek::KimiLinearRecipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(
+                    crate::qwen_deepseek::KimiLinearRecipe::new_kimi_k3(),
+                )),
+            },
+            "bailingmoe3" => match metadata {
+                Some(meta) => crate::qwen_deepseek::BailingMoe3Recipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(crate::qwen_deepseek::BailingMoe3Recipe::new())),
+            },
+            "step35" => match metadata {
+                Some(meta) => crate::qwen_deepseek::Step35Recipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(crate::qwen_deepseek::Step35Recipe::new())),
+            },
+            "clover_moe" => match metadata {
+                Some(meta) => crate::qwen_deepseek::CloverMoeRecipe::from_metadata(meta)
+                    .ok()
+                    .map(|r| Box::new(r) as Box<dyn ArchRecipe>),
+                None => Some(Box::new(crate::qwen_deepseek::CloverMoeRecipe::new())),
+            },
             _ => None,
         }
     }
@@ -2445,6 +2906,114 @@ impl RecipeRegistry {
                 },
                 crate::ssm::NemotronHRecipe::from_metadata,
             ))),
+            "falcon-h1" => Some(Box::new(metadata.map_or_else(
+                crate::ssm::FalconH1Recipe::new,
+                crate::ssm::FalconH1Recipe::from_metadata,
+            ))),
+            "zaya1" => Some(Box::new(metadata.map_or_else(
+                crate::ssm::Zaya1Recipe::new,
+                crate::ssm::Zaya1Recipe::from_metadata,
+            ))),
+            "metis16" => Some(Box::new(metadata.map_or_else(
+                crate::ssm::Metis16Recipe::new,
+                crate::ssm::Metis16Recipe::from_metadata,
+            ))),
+            "plamo2" => Some(Box::new(metadata.map_or_else(
+                crate::ssm::Plamo2Recipe::new,
+                crate::ssm::Plamo2Recipe::from_metadata,
+            ))),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jero-arch-llama")]
+    fn hydrate_llama_variant_recipe(
+        arch: &str,
+        metadata: Option<&ModelMetadata>,
+    ) -> Option<Box<dyn ArchRecipe>> {
+        match arch {
+            "apertus" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::ApertusRecipe::new,
+                jero_arch_llama::ApertusRecipe::from_metadata,
+            ))),
+            "mellum" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::MellumRecipe::new,
+                jero_arch_llama::MellumRecipe::from_metadata,
+            ))),
+            "laguna" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::LagunaRecipe::new,
+                jero_arch_llama::LagunaRecipe::from_metadata,
+            ))),
+            "k2-horizon" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::K2HorizonRecipe::new,
+                jero_arch_llama::K2HorizonRecipe::from_metadata,
+            ))),
+            "beam" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::BeamRecipe::new,
+                jero_arch_llama::BeamRecipe::from_metadata,
+            ))),
+            "ergo" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::ErgoRecipe::new,
+                jero_arch_llama::ErgoRecipe::from_metadata,
+            ))),
+            "bienenelfe1" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::Bienenelfe1Recipe::new,
+                jero_arch_llama::Bienenelfe1Recipe::from_metadata,
+            ))),
+            "kolibri1" => Some(Box::new(metadata.map_or_else(
+                jero_arch_llama::Kolibri1Recipe::new,
+                jero_arch_llama::Kolibri1Recipe::from_metadata,
+            ))),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jero-arch-whisper")]
+    fn hydrate_whisper_audio_recipe(
+        arch: &str,
+        metadata: Option<&ModelMetadata>,
+    ) -> Option<Box<dyn ArchRecipe>> {
+        match arch {
+            "whisper" => {
+                if let Some(meta) = metadata
+                    && let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_metadata(meta)
+                {
+                    return Some(Box::new(recipe));
+                }
+                Some(Box::new(jero_arch_whisper::WhisperRecipe::new()))
+            }
+            "qwen3tts" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::Qwen3TtsRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::Qwen3TtsRecipe::default(),
+            })),
+            "pockettts" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::PocketTtsRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::PocketTtsRecipe::default(),
+            })),
+            "moshi" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::MoshiRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::MoshiRecipe::default(),
+            })),
+            "zonos3" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::Zonos3Recipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::Zonos3Recipe::default(),
+            })),
+            "tiny-voca" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::TinyVocaRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::TinyVocaRecipe::default(),
+            })),
+            "cohere_asr_v2" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::CohereAsrV2Recipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::CohereAsrV2Recipe::default(),
+            })),
+            "clef" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::ClefRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::ClefRecipe::new(),
+            })),
+            "clef_omni" => Some(Box::new(match metadata {
+                Some(meta) => jero_arch_whisper::ClefRecipe::from_metadata(meta).ok()?,
+                None => jero_arch_whisper::ClefRecipe::new_omni(),
+            })),
             _ => None,
         }
     }
@@ -2500,6 +3069,31 @@ impl RecipeRegistry {
                     Some(gguf),
                 ));
             }
+            "qwen3next" => {
+                if let Ok(recipe) = crate::qwen_deepseek::Qwen3NextRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "kimi_linear" | "kimi_k3" => {
+                if let Ok(recipe) = crate::qwen_deepseek::KimiLinearRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "bailingmoe3" => {
+                if let Ok(recipe) = crate::qwen_deepseek::BailingMoe3Recipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "step35" => {
+                if let Ok(recipe) = crate::qwen_deepseek::Step35Recipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "clover_moe" => {
+                if let Ok(recipe) = crate::qwen_deepseek::CloverMoeRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
             _ => {}
         }
 
@@ -2512,14 +3106,77 @@ impl RecipeRegistry {
             && let Ok(recipe) = crate::ssm::NemotronHRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
+        } else if arch == "falcon-h1"
+            && let Ok(recipe) = crate::ssm::FalconH1Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "zaya1"
+            && let Ok(recipe) = crate::ssm::Zaya1Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "metis16"
+            && let Ok(recipe) = crate::ssm::Metis16Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "plamo2"
+            && let Ok(recipe) = crate::ssm::Plamo2Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
         }
 
         #[cfg(feature = "jero-arch-mistral")]
-        if (matches!(arch, "mistral" | "mistral3" | "mixtral")
-            || (arch == "llama" && params.expert_count.unwrap_or(0) > 0))
+        if (matches!(
+            arch,
+            "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+        ) || (arch == "llama" && params.expert_count.unwrap_or(0) > 0))
             && let Ok(recipe) = jero_arch_mistral::MistralRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-llama")]
+        match arch {
+            "apertus" => {
+                if let Ok(r) = jero_arch_llama::ApertusRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "mellum" => {
+                if let Ok(r) = jero_arch_llama::MellumRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "laguna" => {
+                if let Ok(r) = jero_arch_llama::LagunaRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "k2-horizon" => {
+                if let Ok(r) = jero_arch_llama::K2HorizonRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "beam" => {
+                if let Ok(r) = jero_arch_llama::BeamRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "ergo" => {
+                if let Ok(r) = jero_arch_llama::ErgoRecipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "bienenelfe1" => {
+                if let Ok(r) = jero_arch_llama::Bienenelfe1Recipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            "kolibri1" => {
+                if let Ok(r) = jero_arch_llama::Kolibri1Recipe::from_gguf(gguf) {
+                    return Some(Box::new(r));
+                }
+            }
+            _ => {}
         }
 
         #[cfg(feature = "jero-arch-llama")]
@@ -2548,6 +3205,18 @@ impl RecipeRegistry {
             && let Ok(recipe) = jero_arch_dory::DoryRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
+        } else if arch == "dory2"
+            && let Ok(recipe) = jero_arch_dory::Dory2Recipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "ricursive"
+            && let Ok(recipe) = jero_arch_dory::RicursiveRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "domynedge"
+            && let Ok(recipe) = jero_arch_dory::DomynEdgeRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
         } else if matches!(arch, "inkling2" | "inkling2_loop")
             && let Ok(recipe) = jero_arch_dory::Inkling2Recipe::from_gguf(gguf)
         {
@@ -2557,6 +3226,10 @@ impl RecipeRegistry {
         #[cfg(feature = "jero-arch-gemma")]
         if matches!(arch, "gemma2" | "gemma3" | "gemma3_text" | "functiongemma")
             && let Ok(recipe) = crate::gemma::GemmaRecipe::from_gguf(gguf)
+        {
+            return Some(Box::new(recipe));
+        } else if arch == "gemma3n"
+            && let Ok(recipe) = crate::gemma::Gemma3nRecipe::from_gguf(gguf)
         {
             return Some(Box::new(recipe));
         } else if arch == "gemma4"
@@ -2613,10 +3286,48 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-whisper")]
-        if arch == "whisper"
-            && let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_gguf(gguf)
-        {
-            return Some(Box::new(recipe));
+        match arch {
+            "whisper" => {
+                if let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "qwen3tts" => {
+                if let Ok(recipe) = jero_arch_whisper::Qwen3TtsRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "pockettts" => {
+                if let Ok(recipe) = jero_arch_whisper::PocketTtsRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "moshi" => {
+                if let Ok(recipe) = jero_arch_whisper::MoshiRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "zonos3" => {
+                if let Ok(recipe) = jero_arch_whisper::Zonos3Recipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "tiny-voca" => {
+                if let Ok(recipe) = jero_arch_whisper::TinyVocaRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "cohere_asr_v2" => {
+                if let Ok(recipe) = jero_arch_whisper::CohereAsrV2Recipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "clef" | "clef_omni" => {
+                if let Ok(recipe) = jero_arch_whisper::ClefRecipe::from_gguf(gguf) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            _ => {}
         }
 
         Self::instantiate_from_hyperparams(&params, Some(gguf.metadata()))
@@ -2624,20 +3335,124 @@ impl RecipeRegistry {
 
     /// Instantiates a boxed [`ArchRecipe`] dynamically hydrated from a parsed [`SafeTensorsFile`].
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn instantiate_recipe_from_safetensors(
         st: &SafeTensorsFile<'_>,
     ) -> Option<Box<dyn ArchRecipe>> {
         let arch = st.architecture();
+
+        #[cfg(feature = "jero-arch-dory")]
+        match arch {
+            "dory2" => {
+                if let Ok(recipe) = jero_arch_dory::Dory2Recipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "ricursive" => {
+                if let Ok(recipe) = jero_arch_dory::RicursiveRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "domynedge" => {
+                if let Ok(recipe) = jero_arch_dory::DomynEdgeRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            _ => {}
+        }
 
         #[cfg(feature = "jero-arch-gemma")]
         if matches!(arch, "gemma2" | "gemma3" | "gemma3_text" | "functiongemma")
             && let Ok(recipe) = crate::gemma::GemmaRecipe::from_safetensors(st)
         {
             return Some(Box::new(recipe));
+        } else if arch == "gemma3n"
+            && let Ok(recipe) = crate::gemma::Gemma3nRecipe::from_safetensors(st)
+        {
+            return Some(Box::new(recipe));
         } else if arch == "gemma4"
             && let Ok(recipe) = crate::gemma::Gemma4Recipe::from_safetensors(st)
         {
             return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-mistral")]
+        if matches!(
+            arch,
+            "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+        ) && let Ok(recipe) = jero_arch_mistral::MistralRecipe::from_safetensors(st)
+        {
+            return Some(Box::new(recipe));
+        }
+
+        #[cfg(feature = "jero-arch-llama")]
+        match arch {
+            "apertus" => {
+                if let Ok(r) = jero_arch_llama::ApertusRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "mellum" => {
+                if let Ok(r) = jero_arch_llama::MellumRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "laguna" => {
+                if let Ok(r) = jero_arch_llama::LagunaRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "k2-horizon" => {
+                if let Ok(r) = jero_arch_llama::K2HorizonRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "beam" => {
+                if let Ok(r) = jero_arch_llama::BeamRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "ergo" => {
+                if let Ok(r) = jero_arch_llama::ErgoRecipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "bienenelfe1" => {
+                if let Ok(r) = jero_arch_llama::Bienenelfe1Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "kolibri1" => {
+                if let Ok(r) = jero_arch_llama::Kolibri1Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            _ => {}
+        }
+
+        #[cfg(feature = "jero-arch-ssm")]
+        match arch {
+            "falcon-h1" => {
+                if let Ok(r) = crate::ssm::FalconH1Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "zaya1" => {
+                if let Ok(r) = crate::ssm::Zaya1Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "metis16" => {
+                if let Ok(r) = crate::ssm::Metis16Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            "plamo2" => {
+                if let Ok(r) = crate::ssm::Plamo2Recipe::from_safetensors(st) {
+                    return Some(Box::new(r));
+                }
+            }
+            _ => {}
         }
 
         #[cfg(feature = "jero-arch-machine")]
@@ -2677,10 +3492,48 @@ impl RecipeRegistry {
         }
 
         #[cfg(feature = "jero-arch-whisper")]
-        if arch == "whisper"
-            && let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_safetensors(st)
-        {
-            return Some(Box::new(recipe));
+        match arch {
+            "whisper" => {
+                if let Ok(recipe) = jero_arch_whisper::WhisperRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "qwen3tts" => {
+                if let Ok(recipe) = jero_arch_whisper::Qwen3TtsRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "pockettts" => {
+                if let Ok(recipe) = jero_arch_whisper::PocketTtsRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "moshi" => {
+                if let Ok(recipe) = jero_arch_whisper::MoshiRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "zonos3" => {
+                if let Ok(recipe) = jero_arch_whisper::Zonos3Recipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "tiny-voca" => {
+                if let Ok(recipe) = jero_arch_whisper::TinyVocaRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "cohere_asr_v2" => {
+                if let Ok(recipe) = jero_arch_whisper::CohereAsrV2Recipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            "clef" | "clef_omni" => {
+                if let Ok(recipe) = jero_arch_whisper::ClefRecipe::from_safetensors(st) {
+                    return Some(Box::new(recipe));
+                }
+            }
+            _ => {}
         }
 
         #[cfg(feature = "jero-arch-encoder")]
@@ -2767,6 +3620,28 @@ fn validate_raw_gguf_hyperparams(gguf: &GgufFile<'_>) -> Result<(), K3Error> {
         && let Some(val) = gguf.metadata_value("dory.rope.profile")
     {
         jero_arch_dory::DoryRecipe::parse_rope_profile(val)?;
+    }
+    #[cfg(feature = "jero-arch-dory")]
+    if arch == "dory2" {
+        if let Some(val) = gguf.metadata_value("dory2.num_loops") {
+            let loops = val.as_u32().ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "dory2".to_owned(),
+                reason: "dory2.num_loops must be a positive integer in 1..=4".to_owned(),
+            })?;
+            if loops == 0 || loops > 4 {
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "dory2".to_owned(),
+                    reason: format!("dory2.num_loops must be in 1..=4, got {loops}"),
+                });
+            }
+        }
+        if let Some(val) = gguf.metadata_value("dory2.recurrent_kv_cache_mode") {
+            let raw = val.as_str().ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "dory2".to_owned(),
+                reason: "dory2.recurrent_kv_cache_mode must be a string".to_owned(),
+            })?;
+            jero_arch_dory::Dory2Recipe::parse_kv_cache_mode(raw)?;
+        }
     }
     Ok(())
 }
@@ -2945,23 +3820,25 @@ fn recipe_admits_quant(recipe_supports: bool, arch: &str, quant: jero_core::Quan
     if recipe_supports {
         return true;
     }
-    matches!(arch, "dory" | "inkling2" | "inkling2_loop")
-        && matches!(
-            quant,
-            jero_core::QuantType::IQ4_NL
-                | jero_core::QuantType::Q2_K
-                | jero_core::QuantType::Q3_K
-                | jero_core::QuantType::Q4_1
-                | jero_core::QuantType::Q5_1
-                | jero_core::QuantType::IQ1_S
-                | jero_core::QuantType::IQ1_M
-                | jero_core::QuantType::IQ2_XXS
-                | jero_core::QuantType::IQ2_XS
-                | jero_core::QuantType::IQ2_S
-                | jero_core::QuantType::IQ3_XXS
-                | jero_core::QuantType::IQ3_S
-                | jero_core::QuantType::IQ4_XS
-        )
+    matches!(
+        arch,
+        "dory" | "dory2" | "ricursive" | "domynedge" | "inkling2" | "inkling2_loop"
+    ) && matches!(
+        quant,
+        jero_core::QuantType::IQ4_NL
+            | jero_core::QuantType::Q2_K
+            | jero_core::QuantType::Q3_K
+            | jero_core::QuantType::Q4_1
+            | jero_core::QuantType::Q5_1
+            | jero_core::QuantType::IQ1_S
+            | jero_core::QuantType::IQ1_M
+            | jero_core::QuantType::IQ2_XXS
+            | jero_core::QuantType::IQ2_XS
+            | jero_core::QuantType::IQ2_S
+            | jero_core::QuantType::IQ3_XXS
+            | jero_core::QuantType::IQ3_S
+            | jero_core::QuantType::IQ4_XS
+    )
 }
 
 /// Extracts `"model_type"` from an adjacent `HuggingFace` sidecar `config.json`.
@@ -4386,5 +5263,234 @@ mod tests {
         let ds2_recipe = verify_container_capabilities(&ds2_bytes)
             .expect("deepseek2 combined key_length + expert_feed_forward_length must validate");
         assert_eq!(ds2_recipe.architecture_id(), "deepseek2");
+    }
+
+    fn assert_dory2_tuning_overrides(gguf: &GgufFile<'_>) {
+        if cfg!(miri) {
+            for bad in [0, 5] {
+                let tuning = jero_core::TuningProfile {
+                    recurrent_loops: Some(bad),
+                    ..jero_core::TuningProfile::default()
+                };
+                assert!(instantiate_recipe_from_gguf_with_tuning(gguf, &tuning).is_err());
+            }
+            return;
+        }
+        let tuning = jero_core::TuningProfile {
+            recurrent_loops: Some(4),
+            recurrent_kv_cache_mode: Some("last_loop".to_owned()),
+            ..jero_core::TuningProfile::default()
+        };
+        let overridden = instantiate_recipe_from_gguf_with_tuning(gguf, &tuning)
+            .expect("override succeeds")
+            .expect("dory2 recipe returned");
+        assert_eq!(overridden.architecture_id(), "dory2");
+
+        for bad in [0, 5] {
+            let bad_loops = jero_core::TuningProfile {
+                recurrent_loops: Some(bad),
+                ..tuning.clone()
+            };
+            assert!(instantiate_recipe_from_gguf_with_tuning(gguf, &bad_loops).is_err());
+        }
+        let bad_mode = jero_core::TuningProfile {
+            recurrent_loops: Some(2),
+            recurrent_kv_cache_mode: Some("invalid_mode".to_owned()),
+            ..tuning
+        };
+        assert!(instantiate_recipe_from_gguf_with_tuning(gguf, &bad_mode).is_err());
+    }
+
+    #[test]
+    fn test_m11_dory2_hyperparams_non_blk0_inference_and_loop_overrides() {
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+        assert!(is_dory_family("dory"));
+        assert!(is_dory_family("dory2"));
+        assert!(!is_dory_family("llama"));
+
+        // dory2 layout: blk.0 is 'M' GDP with attn_k width m * key_dim and ssm_out.weight,
+        // blk.1 is '-' MLP with ffn_up.weight, blk.5 is '*' GQA with attn_k width n_kv * head_dim.
+        // Scale down under Miri so synthetic GGUF payload allocation stays fast.
+        let (emb, ffn, hd, ssm_k_w, gqa_k_w) = if cfg!(miri) {
+            (48_u32, 192_u32, 2_u32, 24_u32, 16_u32)
+        } else {
+            (3072_u32, 12288_u32, 128_u32, 1536_u32, 1024_u32)
+        };
+        let bytes = create_synthetic_gguf_v3_with_kvs(
+            "dory2",
+            32,
+            &[
+                ("dory2.block_count", GgufValue::Uint32(6)),
+                ("dory2.input_layer_count", GgufValue::Uint32(2)),
+                ("dory2.recurrent_layer_count", GgufValue::Uint32(2)),
+                ("dory2.output_layer_count", GgufValue::Uint32(2)),
+                ("dory2.num_loops", GgufValue::Uint32(2)),
+                (
+                    "dory2.recurrent_kv_cache_mode",
+                    GgufValue::String("per_loop"),
+                ),
+                ("dory2.layer_pattern", GgufValue::String("M-M-M*")),
+                ("dory2.embedding_length", GgufValue::Uint32(emb)),
+                ("dory2.attention.head_count", GgufValue::Uint32(24)),
+                ("dory2.attention.head_count_kv", GgufValue::Uint32(8)),
+                ("dory2.ssm.conv_kernel", GgufValue::Uint32(4)),
+                ("dory2.ssm.inner_size", GgufValue::Uint32(emb)),
+                (
+                    "dory2.ssm.state_size",
+                    GgufValue::Uint32(if cfg!(miri) { 4 } else { 64 }),
+                ),
+                (
+                    "dory2.ssm.time_step_rank",
+                    GgufValue::Uint32(if cfg!(miri) { 8 } else { 96 }),
+                ),
+                (
+                    "dory2.ssm.group_count",
+                    GgufValue::Uint32(if cfg!(miri) { 2 } else { 8 }),
+                ),
+                ("dory2.ssm.householder_count", GgufValue::Uint32(3)),
+                (
+                    "dory2.loop_conditioning.hidden_size",
+                    GgufValue::Uint32(if cfg!(miri) { 16 } else { 256 }),
+                ),
+                (
+                    "dory2.loop_adapter_rank",
+                    GgufValue::Uint32(if cfg!(miri) { 16 } else { 256 }),
+                ),
+                ("dory2.context_length", GgufValue::Uint32(1024)),
+            ],
+            &[
+                (
+                    "blk.0.ssm_out.weight",
+                    QuantType::F32,
+                    &[emb as usize, emb as usize],
+                ),
+                (
+                    "blk.0.attn_k.weight",
+                    QuantType::F32,
+                    &[emb as usize, ssm_k_w as usize],
+                ),
+                (
+                    "blk.1.ffn_up.weight",
+                    QuantType::F32,
+                    &[emb as usize, ffn as usize],
+                ),
+                (
+                    "blk.5.attn_k.weight",
+                    QuantType::F32,
+                    &[emb as usize, gqa_k_w as usize],
+                ),
+            ],
+        );
+        let gguf = GgufFile::parse(&bytes).expect("parse dory2 gguf");
+        let params = GgufHyperparams::from_gguf(&gguf);
+        assert_eq!(params.feed_forward_length, ffn as usize);
+        assert_eq!(params.key_length, hd as usize);
+        assert_eq!(params.explicit_key_length, Some(hd as usize));
+
+        // Explicit metadata key_length takes precedence over tensor shape inference.
+        let bytes_explicit = create_synthetic_gguf_v3_with_kvs(
+            "dory2",
+            32,
+            &[
+                ("dory2.embedding_length", GgufValue::Uint32(emb)),
+                ("dory2.attention.head_count", GgufValue::Uint32(24)),
+                ("dory2.attention.head_count_kv", GgufValue::Uint32(8)),
+                ("dory2.attention.key_length", GgufValue::Uint32(96)),
+                ("dory2.context_length", GgufValue::Uint32(1024)),
+            ],
+            &[(
+                "blk.5.attn_k.weight",
+                QuantType::F32,
+                &[emb as usize, gqa_k_w as usize],
+            )],
+        );
+        let gguf_explicit = GgufFile::parse(&bytes_explicit).expect("parse explicit key_length");
+        let params_explicit = GgufHyperparams::from_metadata(gguf_explicit.metadata());
+        assert_eq!(params_explicit.key_length, 96);
+
+        assert_dory2_tuning_overrides(&gguf);
+    }
+
+    #[test]
+    fn test_m13_all_33_architectures_registered_and_hydratable() {
+        use jero_core::test_helpers::create_synthetic_gguf_v3_with_kvs;
+        let supported = RecipeRegistry::supported_architectures();
+        let expected: &[&str] = &[
+            // jero-arch-dory
+            "dory2",
+            "ricursive",
+            "domynedge",
+            // jero-arch-gemma
+            "gemma3n",
+            // jero-arch-ssm
+            "falcon-h1",
+            "zaya1",
+            "metis16",
+            "plamo2",
+            // jero-arch-qwen
+            "qwen3next",
+            "kimi_linear",
+            "kimi_k3",
+            "bailingmoe3",
+            "step35",
+            "clover_moe",
+            // jero-arch-mistral
+            "mistral4",
+            "sensenova_u1",
+            // jero-arch-llama
+            "apertus",
+            "mellum",
+            "laguna",
+            "k2-horizon",
+            "beam",
+            "ergo",
+            "bienenelfe1",
+            "kolibri1",
+            // jero-arch-vision
+            "molmo3",
+            // jero-arch-whisper
+            "qwen3tts",
+            "pockettts",
+            "moshi",
+            "zonos3",
+            "tiny-voca",
+            "cohere_asr_v2",
+            "clef",
+            "clef_omni",
+        ];
+        assert_eq!(expected.len(), 33);
+        for &arch in expected {
+            assert!(
+                supported.contains(&arch),
+                "missing '{arch}' from supported_architectures()"
+            );
+            let found = RecipeRegistry::find_recipe(arch)
+                .unwrap_or_else(|| panic!("find_recipe('{arch}') returned None"));
+            assert_eq!(found.architecture_id(), arch);
+
+            // Verify metadata, GGUF, and SafeTensors hydration paths.
+            let gguf_bytes = create_synthetic_gguf_v3_with_kvs(arch, 32, &[], &[]);
+            let gguf = GgufFile::parse(&gguf_bytes)
+                .unwrap_or_else(|e| panic!("parse synthetic gguf for '{arch}': {e}"));
+            let from_meta = RecipeRegistry::instantiate_recipe(gguf.metadata())
+                .unwrap_or_else(|| panic!("instantiate_recipe('{arch}') returned None"));
+            assert_eq!(from_meta.architecture_id(), arch);
+
+            let from_gguf = RecipeRegistry::instantiate_recipe_from_gguf(&gguf)
+                .unwrap_or_else(|| panic!("instantiate_recipe_from_gguf('{arch}') returned None"));
+            assert_eq!(from_gguf.architecture_id(), arch);
+
+            let st_bytes = jero_core::safetensors::test_helpers::create_synthetic_safetensors(
+                &[("model_type", arch)],
+                &[],
+            );
+            let st = SafeTensorsFile::from_bytes(&st_bytes)
+                .unwrap_or_else(|e| panic!("parse synthetic safetensors for '{arch}': {e}"));
+            let from_st =
+                RecipeRegistry::instantiate_recipe_from_safetensors(&st).unwrap_or_else(|| {
+                    panic!("instantiate_recipe_from_safetensors('{arch}') returned None")
+                });
+            assert_eq!(from_st.architecture_id(), arch);
+        }
     }
 }
