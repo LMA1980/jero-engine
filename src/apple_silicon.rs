@@ -1,4 +1,4 @@
-//! Apple M5 / M5 Pro / M5 Max silicon discovery, core-tier scheduling, and Darwin thread policy.
+//! Apple M5 / M5 Pro / M5 Max / M5 Ultra silicon discovery, core-tier scheduling, and Darwin thread policy.
 //!
 //! Self-contained topology and ISA discovery using macOS `sysctlbyname` and `rdsvl` so
 //! `jero-engine` builds independently against `jero-kernels-rvv` `main` while exposing
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 /// Apple M5 (`Hidra`) `hw.cpufamily` value (unsigned 32-bit).
 pub const CPUFAMILY_ARM_HIDRA: u32 = 0x1d5a_87e8;
 
-/// Apple M5 Pro / M5 Max (`Sotra`) `hw.cpufamily` value (unsigned 32-bit; negative as `i32`).
+/// Apple M5 Pro / M5 Max / M5 Ultra (`Sotra`) `hw.cpufamily` value (unsigned 32-bit; negative as `i32`).
 pub const CPUFAMILY_ARM_SOTRA: u32 = 0xf76c_5b1a;
 
 /// Darwin `hw.cpusubfamily` for high-speed tier configurations (`M5 Pro`).
@@ -23,6 +23,9 @@ pub const CPUSUBFAMILY_ARM_HS: u32 = 4;
 
 /// Darwin `hw.cpusubfamily` for high-core/high-density configurations (`M5 Max`).
 pub const CPUSUBFAMILY_ARM_HC_HD: u32 = 5;
+
+/// Darwin `hw.cpusubfamily` for `UltraFusion` multi-die configurations (`M5 Ultra`).
+pub const CPUSUBFAMILY_ARM_HA: u32 = 6;
 
 /// Darwin `QoS` class constant: `QOS_CLASS_USER_INTERACTIVE`.
 pub const QOS_CLASS_USER_INTERACTIVE_RAW: u32 = 0x21;
@@ -45,26 +48,30 @@ pub enum AppleSiliconVariant {
     M5Pro,
     /// Apple M5 Max (`CPUFAMILY_ARM_SOTRA`, `Super` + `Performance` tiers, higher core count).
     M5Max,
+    /// Apple M5 Ultra (`CPUFAMILY_ARM_SOTRA` `UltraFusion`, `Super` + `Performance` tiers, up to 36 cores).
+    M5Ultra,
 }
 
 impl AppleSiliconVariant {
-    /// Canonical lowercase identifier (`"m5"`, `"m5-pro"`, `"m5-max"`).
+    /// Canonical lowercase identifier (`"m5"`, `"m5-pro"`, `"m5-max"`, `"m5-ultra"`).
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::M5 => "m5",
             Self::M5Pro => "m5-pro",
             Self::M5Max => "m5-max",
+            Self::M5Ultra => "m5-ultra",
         }
     }
 
-    /// Parses a variant name from simulation overrides (`"m5"`, `"m5-pro"`, `"m5-max"`).
+    /// Parses a variant name from simulation overrides (`"m5"`, `"m5-pro"`, `"m5-max"`, `"m5-ultra"`).
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "m5" => Some(Self::M5),
             "m5-pro" | "m5pro" | "m5_pro" => Some(Self::M5Pro),
             "m5-max" | "m5max" | "m5_max" => Some(Self::M5Max),
+            "m5-ultra" | "m5ultra" | "m5_ultra" => Some(Self::M5Ultra),
             _ => None,
         }
     }
@@ -107,7 +114,9 @@ impl AppleCoreTierKind {
         } else {
             match variant {
                 AppleSiliconVariant::M5 => Self::Efficiency,
-                AppleSiliconVariant::M5Pro | AppleSiliconVariant::M5Max => Self::Performance,
+                AppleSiliconVariant::M5Pro
+                | AppleSiliconVariant::M5Max
+                | AppleSiliconVariant::M5Ultra => Self::Performance,
             }
         }
     }
@@ -294,6 +303,18 @@ impl AppleSiliconProfile {
                 6,
                 8_388_608,
             ),
+            AppleSiliconVariant::M5Ultra => (
+                "Apple M5 Ultra (simulated)",
+                CPUFAMILY_ARM_SOTRA,
+                CPUSUBFAMILY_ARM_HA,
+                36,
+                12,
+                AppleCoreTierKind::Performance,
+                "Performance",
+                24,
+                6,
+                8_388_608,
+            ),
         };
         Self {
             variant: Some(variant),
@@ -308,7 +329,7 @@ impl AppleSiliconProfile {
                     name: "Super".to_owned(),
                     tier: AppleCoreTierKind::Super,
                     physical_cpus: super_cpus,
-                    cpus_per_l2: super_cpus,
+                    cpus_per_l2: super_cpus.min(6),
                     l1d_bytes: 131_072,
                     l2_bytes: 16_777_216,
                 },
@@ -366,22 +387,31 @@ impl AppleSiliconProfile {
         total_cpus: usize,
     ) -> Option<AppleSiliconVariant> {
         let lower = brand_string.to_ascii_lowercase();
+        let is_m5_brand = lower.contains("apple m5");
+        if cpufamily == CPUFAMILY_ARM_SOTRA || is_m5_brand {
+            if lower.contains("ultra") {
+                return Some(AppleSiliconVariant::M5Ultra);
+            }
+            if lower.contains("max") {
+                return Some(AppleSiliconVariant::M5Max);
+            }
+            if lower.contains("pro") {
+                return Some(AppleSiliconVariant::M5Pro);
+            }
+        }
         if cpufamily == CPUFAMILY_ARM_HIDRA {
             return Some(AppleSiliconVariant::M5);
         }
         if cpufamily == CPUFAMILY_ARM_SOTRA {
-            if lower.contains("max") || cpusubfamily == CPUSUBFAMILY_ARM_HC_HD || total_cpus > 15 {
+            if cpusubfamily == CPUSUBFAMILY_ARM_HA || total_cpus > 18 {
+                return Some(AppleSiliconVariant::M5Ultra);
+            }
+            if cpusubfamily == CPUSUBFAMILY_ARM_HC_HD {
                 return Some(AppleSiliconVariant::M5Max);
             }
             return Some(AppleSiliconVariant::M5Pro);
         }
-        if lower.contains("apple m5 max") {
-            return Some(AppleSiliconVariant::M5Max);
-        }
-        if lower.contains("apple m5 pro") {
-            return Some(AppleSiliconVariant::M5Pro);
-        }
-        if lower.contains("apple m5") {
+        if is_m5_brand {
             return Some(AppleSiliconVariant::M5);
         }
         None
@@ -738,6 +768,17 @@ mod tests {
     #[test]
     fn test_unsigned_sotra_and_hidra_classification() {
         // 0xf76c_5b1a has bit 31 set (-143893734 as i32); verify unsigned u32 decoding.
+        for cores in [9_usize, 10] {
+            assert_eq!(
+                AppleSiliconProfile::classify_variant(
+                    CPUFAMILY_ARM_HIDRA,
+                    CPUSUBFAMILY_ARM_HS,
+                    "Apple M5",
+                    cores
+                ),
+                Some(AppleSiliconVariant::M5)
+            );
+        }
         assert_eq!(
             AppleSiliconProfile::classify_variant(
                 CPUFAMILY_ARM_SOTRA,
@@ -745,6 +786,17 @@ mod tests {
                 "Apple M5 Pro",
                 15
             ),
+            Some(AppleSiliconVariant::M5Pro)
+        );
+        // 18-core M5 Pro (6S + 12P) must stay M5Pro under either subfamily tag.
+        for sub in [CPUSUBFAMILY_ARM_HS, CPUSUBFAMILY_ARM_HC_HD] {
+            assert_eq!(
+                AppleSiliconProfile::classify_variant(CPUFAMILY_ARM_SOTRA, sub, "Apple M5 Pro", 18),
+                Some(AppleSiliconVariant::M5Pro)
+            );
+        }
+        assert_eq!(
+            AppleSiliconProfile::classify_variant(CPUFAMILY_ARM_SOTRA, CPUSUBFAMILY_ARM_HS, "", 18),
             Some(AppleSiliconVariant::M5Pro)
         );
         assert_eq!(
@@ -758,12 +810,49 @@ mod tests {
         );
         assert_eq!(
             AppleSiliconProfile::classify_variant(
-                CPUFAMILY_ARM_HIDRA,
-                CPUSUBFAMILY_ARM_HS,
-                "Apple M5",
-                10
+                CPUFAMILY_ARM_SOTRA,
+                CPUSUBFAMILY_ARM_HC_HD,
+                "",
+                18
             ),
-            Some(AppleSiliconVariant::M5)
+            Some(AppleSiliconVariant::M5Max)
+        );
+        for sub in [CPUSUBFAMILY_ARM_HC_HD, CPUSUBFAMILY_ARM_HA] {
+            assert_eq!(
+                AppleSiliconProfile::classify_variant(
+                    CPUFAMILY_ARM_SOTRA,
+                    sub,
+                    "Apple M5 Ultra",
+                    36
+                ),
+                Some(AppleSiliconVariant::M5Ultra)
+            );
+        }
+        assert_eq!(
+            AppleSiliconProfile::classify_variant(CPUFAMILY_ARM_SOTRA, CPUSUBFAMILY_ARM_HA, "", 32),
+            Some(AppleSiliconVariant::M5Ultra)
+        );
+        assert_eq!(
+            AppleSiliconProfile::classify_variant(CPUFAMILY_ARM_SOTRA, CPUSUBFAMILY_ARM_HS, "", 36),
+            Some(AppleSiliconVariant::M5Ultra)
+        );
+        assert_eq!(
+            AppleSiliconProfile::classify_variant(
+                0x17d5_b93a,
+                CPUSUBFAMILY_ARM_HS,
+                "Apple M4 Pro",
+                14
+            ),
+            None
+        );
+        assert_eq!(
+            AppleSiliconProfile::classify_variant(
+                0x5f4d_ea93,
+                CPUSUBFAMILY_ARM_HC_HD,
+                "Apple M3 Ultra",
+                28
+            ),
+            None
         );
     }
 
@@ -807,5 +896,27 @@ mod tests {
             18
         );
         assert!(resolve_apple_cluster_threads(&m5_max, AppleClusterPreset::M5Eff, None).is_err());
+
+        let m5_ultra = AppleSiliconProfile::simulated(AppleSiliconVariant::M5Ultra);
+        assert_eq!(
+            resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5All, None)
+                .expect("m5-ultra all")
+                .threads,
+            36
+        );
+        let ultra_super =
+            resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Super, None)
+                .expect("m5-ultra super");
+        assert_eq!(ultra_super.threads, 12);
+        assert!(ultra_super.l2_affinity_tags[..6].iter().all(|&t| t == 1));
+        assert!(ultra_super.l2_affinity_tags[6..12].iter().all(|&t| t == 2));
+        let ultra_perf = resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Perf, None)
+            .expect("m5-ultra perf");
+        assert_eq!(ultra_perf.threads, 24);
+        assert_eq!(ultra_perf.l2_affinity_tags[0], 1);
+        assert_eq!(ultra_perf.l2_affinity_tags[6], 2);
+        assert_eq!(ultra_perf.l2_affinity_tags[12], 3);
+        assert_eq!(ultra_perf.l2_affinity_tags[18], 4);
+        assert!(resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Eff, None).is_err());
     }
 }

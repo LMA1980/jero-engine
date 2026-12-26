@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use jero_core::{ArchRecipe, GgufValue, QuantType};
 use jero_engine::apple_silicon::{
     AppleClusterPreset, AppleQosClass, AppleSiliconProfile, AppleSiliconVariant,
-    CPUFAMILY_ARM_HIDRA, CPUFAMILY_ARM_SOTRA, CPUSUBFAMILY_ARM_HC_HD, CPUSUBFAMILY_ARM_HS,
-    resolve_apple_cluster_threads,
+    CPUFAMILY_ARM_HIDRA, CPUFAMILY_ARM_SOTRA, CPUSUBFAMILY_ARM_HA, CPUSUBFAMILY_ARM_HC_HD,
+    CPUSUBFAMILY_ARM_HS, resolve_apple_cluster_threads,
 };
 use jero_engine::distributed::pipeline::{LayerRange, validate_contiguous_stages};
 use jero_engine::distributed::tls::{
@@ -364,11 +364,29 @@ fn test_apple_m5_family_profiles_and_tier_rejection() {
     assert_eq!(
         AppleSiliconProfile::classify_variant(
             CPUFAMILY_ARM_SOTRA,
+            CPUSUBFAMILY_ARM_HS,
+            "Apple M5 Pro",
+            18
+        ),
+        Some(AppleSiliconVariant::M5Pro)
+    );
+    assert_eq!(
+        AppleSiliconProfile::classify_variant(
+            CPUFAMILY_ARM_SOTRA,
             CPUSUBFAMILY_ARM_HC_HD,
             "Apple M5 Max",
             18
         ),
         Some(AppleSiliconVariant::M5Max)
+    );
+    assert_eq!(
+        AppleSiliconProfile::classify_variant(
+            CPUFAMILY_ARM_SOTRA,
+            CPUSUBFAMILY_ARM_HA,
+            "Apple M5 Ultra",
+            36
+        ),
+        Some(AppleSiliconVariant::M5Ultra)
     );
 
     let m5 = AppleSiliconProfile::simulated(AppleSiliconVariant::M5);
@@ -396,6 +414,27 @@ fn test_apple_m5_family_profiles_and_tier_rejection() {
             .expect("m5-max all")
             .threads,
         18
+    );
+
+    let m5_ultra = AppleSiliconProfile::simulated(AppleSiliconVariant::M5Ultra);
+    assert!(resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Eff, None).is_err());
+    assert_eq!(
+        resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5All, None)
+            .expect("m5-ultra all")
+            .threads,
+        36
+    );
+    assert_eq!(
+        resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Super, None)
+            .expect("m5-ultra super")
+            .threads,
+        12
+    );
+    assert_eq!(
+        resolve_apple_cluster_threads(&m5_ultra, AppleClusterPreset::M5Perf, None)
+            .expect("m5-ultra perf")
+            .threads,
+        24
     );
 }
 

@@ -1010,7 +1010,7 @@ pub fn resolve_affinity_with<T: CpuTopologyInspector>(
                 K3Error::CapabilityMismatch {
                     architecture: "apple_silicon".to_owned(),
                     reason: format!(
-                        "cluster preset '{}' requires Apple M5 / M5 Pro / M5 Max silicon (or JERO_SIMULATE_APPLE_SILICON=m5|m5-pro|m5-max)",
+                        "cluster preset '{}' requires Apple M5 / M5 Pro / M5 Max / M5 Ultra silicon (or JERO_SIMULATE_APPLE_SILICON=m5|m5-pro|m5-max|m5-ultra)",
                         preset.as_str()
                     ),
                 }
