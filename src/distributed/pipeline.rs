@@ -385,6 +385,28 @@ pub fn model_vocab_size(weights: &LockedModelWeights) -> usize {
     )
 }
 
+#[cfg(feature = "jero-kernels-rvv")]
+#[derive(Debug, Default)]
+struct ShardScratch {
+    prequant: PreQuantizedInput,
+    rope_cos: Vec<f32>,
+    rope_sin: Vec<f32>,
+    norm_buf: Vec<f32>,
+    q_buf: Vec<f32>,
+    k_buf: Vec<f32>,
+    v_buf: Vec<f32>,
+    attn_out: Vec<f32>,
+    proj_buf: Vec<f32>,
+    gate_buf: Vec<f32>,
+    up_buf: Vec<f32>,
+    act_buf: Vec<f32>,
+    scores: Vec<f32>,
+    qkv_tmp: Vec<f32>,
+    fused_tmp: Vec<f32>,
+    norm_tmp: Vec<f32>,
+    final_norm: Vec<f32>,
+}
+
 /// Stateful executor for one pipeline stage (`layer_start..layer_end`) with shard-sized KV cache.
 #[derive(Debug)]
 pub struct PipelineStageExecutor {
@@ -398,6 +420,8 @@ pub struct PipelineStageExecutor {
     vocab_size: usize,
     transformer_geom: Option<TransformerGeom>,
     kv_arena: SingleSlotKvArena,
+    #[cfg(feature = "jero-kernels-rvv")]
+    scratch: ShardScratch,
 }
 
 impl PipelineStageExecutor {
@@ -443,6 +467,8 @@ impl PipelineStageExecutor {
             vocab_size,
             transformer_geom,
             kv_arena,
+            #[cfg(feature = "jero-kernels-rvv")]
+            scratch: ShardScratch::default(),
         })
     }
 
@@ -815,24 +841,41 @@ impl PipelineStageExecutor {
             let end_pos = seq_pos + seq_len;
             let inv_freq = precompute_rope_inv_freq(geom.head_dim, geom.rope_theta, None, end_pos)?;
             let half_rot = geom.head_dim / 2;
-            let mut rope_cos = vec![0.0_f32; half_rot];
-            let mut rope_sin = vec![0.0_f32; half_rot];
             let rope_type = if geom.use_neox_rope {
                 RopeType::NeoX
             } else {
                 RopeType::Norm
             };
-            let mut prequant = PreQuantizedInput::new();
-            let mut norm_buf = vec![0.0_f32; seq_len * h];
-            let mut q_buf = vec![0.0_f32; seq_len * geom.total_q];
-            let mut k_buf = vec![0.0_f32; seq_len * geom.total_kv];
-            let mut v_buf = vec![0.0_f32; seq_len * geom.total_kv];
-            let mut attn_out = vec![0.0_f32; seq_len * geom.total_q];
-            let mut proj_buf = vec![0.0_f32; seq_len * h];
-            let mut gate_buf = vec![0.0_f32; seq_len * geom.ffn_dim];
-            let mut up_buf = vec![0.0_f32; seq_len * geom.ffn_dim];
-            let mut act_buf = vec![0.0_f32; seq_len * geom.ffn_dim];
-            let mut scores = vec![0.0_f32; end_pos];
+            let sc = &mut self.scratch;
+            sc.rope_cos.resize(half_rot, 0.0_f32);
+            sc.rope_sin.resize(half_rot, 0.0_f32);
+            sc.norm_buf.resize(seq_len * h, 0.0_f32);
+            sc.q_buf.resize(seq_len * geom.total_q, 0.0_f32);
+            sc.k_buf.resize(seq_len * geom.total_kv, 0.0_f32);
+            sc.v_buf.resize(seq_len * geom.total_kv, 0.0_f32);
+            sc.attn_out.resize(seq_len * geom.total_q, 0.0_f32);
+            sc.proj_buf.resize(seq_len * h, 0.0_f32);
+            sc.gate_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+            sc.up_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+            sc.act_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+            sc.scores.resize(end_pos, 0.0_f32);
+            let prequant = &mut sc.prequant;
+            let rope_cos = &mut sc.rope_cos[..half_rot];
+            let rope_sin = &mut sc.rope_sin[..half_rot];
+            let norm_buf = &mut sc.norm_buf[..seq_len * h];
+            let q_buf = &mut sc.q_buf[..seq_len * geom.total_q];
+            let k_buf = &mut sc.k_buf[..seq_len * geom.total_kv];
+            let v_buf = &mut sc.v_buf[..seq_len * geom.total_kv];
+            let attn_out = &mut sc.attn_out[..seq_len * geom.total_q];
+            let proj_buf = &mut sc.proj_buf[..seq_len * h];
+            let gate_buf = &mut sc.gate_buf[..seq_len * geom.ffn_dim];
+            let up_buf = &mut sc.up_buf[..seq_len * geom.ffn_dim];
+            let act_buf = &mut sc.act_buf[..seq_len * geom.ffn_dim];
+            let scores = &mut sc.scores[..end_pos];
+            let qkv_tmp = &mut sc.qkv_tmp;
+            let fused_tmp = &mut sc.fused_tmp;
+            let norm_tmp = &mut sc.norm_tmp;
+            let final_norm = &mut sc.final_norm;
 
             #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
             let attn_scale = 1.0_f32 / (geom.head_dim as f32).sqrt();
@@ -847,7 +890,7 @@ impl PipelineStageExecutor {
                     h,
                 )?;
                 apply_norm_rows(
-                    &mut norm_buf,
+                    norm_buf,
                     &hidden,
                     &w_attn_norm,
                     h,
@@ -856,17 +899,16 @@ impl PipelineStageExecutor {
                     geom.is_gemma,
                 )?;
 
+                // `PreQuantizedInput` caches by `(m, k)` only: invalidate whenever the activation
+                // buffer contents change so sibling projections never reuse stale quantization.
+                prequant.begin_batch(seq_len, h);
                 let qkv_fused = format!("blk.{global_l}.attn_qkv.weight");
                 if self.weights.contains_tensor(&qkv_fused) {
                     let w_qkv = self.weights.tensor(&qkv_fused)?;
-                    let mut qkv = vec![0.0_f32; seq_len * (geom.total_q + 2 * geom.total_kv)];
-                    matmul_prequant_q8_parallel(
-                        &mut qkv,
-                        &w_qkv,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
+                    let qkv_len = seq_len * (geom.total_q + 2 * geom.total_kv);
+                    qkv_tmp.resize(qkv_len, 0.0_f32);
+                    let qkv = &mut qkv_tmp[..qkv_len];
+                    matmul_prequant_q8_parallel(qkv, &w_qkv, norm_buf, prequant, seq_len)?;
                     let row_w = geom.total_q + 2 * geom.total_kv;
                     for t in 0..seq_len {
                         let row = &qkv[t * row_w..(t + 1) * row_w];
@@ -887,43 +929,25 @@ impl PipelineStageExecutor {
                     let wv = self
                         .weights
                         .tensor(&format!("blk.{global_l}.attn_v.weight"))?;
-                    matmul_prequant_q8_parallel(
-                        &mut q_buf,
-                        &wq,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
-                    matmul_prequant_q8_parallel(
-                        &mut k_buf,
-                        &wk,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
-                    matmul_prequant_q8_parallel(
-                        &mut v_buf,
-                        &wv,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
+                    matmul_prequant_q8_parallel(q_buf, &wq, norm_buf, prequant, seq_len)?;
+                    matmul_prequant_q8_parallel(k_buf, &wk, norm_buf, prequant, seq_len)?;
+                    matmul_prequant_q8_parallel(v_buf, &wv, norm_buf, prequant, seq_len)?;
                     add_bias_if_present(
-                        &mut q_buf,
+                        q_buf,
                         self.weights.as_ref(),
                         &format!("blk.{global_l}.attn_q.bias"),
                         geom.total_q,
                         seq_len,
                     )?;
                     add_bias_if_present(
-                        &mut k_buf,
+                        k_buf,
                         self.weights.as_ref(),
                         &format!("blk.{global_l}.attn_k.bias"),
                         geom.total_kv,
                         seq_len,
                     )?;
                     add_bias_if_present(
-                        &mut v_buf,
+                        v_buf,
                         self.weights.as_ref(),
                         &format!("blk.{global_l}.attn_v.bias"),
                         geom.total_kv,
@@ -936,12 +960,13 @@ impl PipelineStageExecutor {
                 let kn_name = format!("blk.{global_l}.attn_k_norm.weight");
                 if self.weights.contains_tensor(&qn_name) {
                     let w_qn = load_1d_f32(self.weights.as_ref(), &qn_name, geom.head_dim)?;
-                    let mut tmp = vec![0.0_f32; geom.head_dim];
+                    norm_tmp.resize(geom.head_dim, 0.0_f32);
+                    let tmp = &mut norm_tmp[..geom.head_dim];
                     for chunk in q_buf.chunks_exact_mut(geom.head_dim) {
                         tmp.copy_from_slice(chunk);
                         apply_norm_rows(
                             chunk,
-                            &tmp,
+                            tmp,
                             &w_qn,
                             geom.head_dim,
                             1,
@@ -952,12 +977,13 @@ impl PipelineStageExecutor {
                 }
                 if self.weights.contains_tensor(&kn_name) {
                     let w_kn = load_1d_f32(self.weights.as_ref(), &kn_name, geom.head_dim)?;
-                    let mut tmp = vec![0.0_f32; geom.head_dim];
+                    norm_tmp.resize(geom.head_dim, 0.0_f32);
+                    let tmp = &mut norm_tmp[..geom.head_dim];
                     for chunk in k_buf.chunks_exact_mut(geom.head_dim) {
                         tmp.copy_from_slice(chunk);
                         apply_norm_rows(
                             chunk,
-                            &tmp,
+                            tmp,
                             &w_kn,
                             geom.head_dim,
                             1,
@@ -976,8 +1002,8 @@ impl PipelineStageExecutor {
                             geom.rope_theta,
                             1.0,
                             Some(&inv_freq),
-                            &mut rope_cos,
-                            &mut rope_sin,
+                            rope_cos,
+                            rope_sin,
                         )?;
                         apply_rope_with_cos_sin(
                             &mut q_buf[t * geom.total_q..(t + 1) * geom.total_q],
@@ -985,8 +1011,8 @@ impl PipelineStageExecutor {
                             geom.head_dim,
                             geom.head_dim,
                             rope_type,
-                            &rope_cos,
-                            &rope_sin,
+                            rope_cos,
+                            rope_sin,
                         )?;
                         apply_rope_with_cos_sin(
                             &mut k_buf[t * geom.total_kv..(t + 1) * geom.total_kv],
@@ -994,8 +1020,8 @@ impl PipelineStageExecutor {
                             geom.head_dim,
                             geom.head_dim,
                             rope_type,
-                            &rope_cos,
-                            &rope_sin,
+                            rope_cos,
+                            rope_sin,
                         )?;
                     }
                 }
@@ -1016,8 +1042,8 @@ impl PipelineStageExecutor {
                 let v_valid = &kv_all[v_off..v_off + end_pos * geom.total_kv];
                 let mask_cfg = AttentionMaskConfig::causal(seq_pos, attn_scale);
                 gqa_causal_attention_prefill_f32(
-                    &mut attn_out,
-                    &q_buf,
+                    attn_out,
+                    q_buf,
                     k_valid,
                     v_valid,
                     seq_len,
@@ -1026,15 +1052,16 @@ impl PipelineStageExecutor {
                     geom.head_dim,
                     end_pos,
                     mask_cfg,
-                    &mut scores,
+                    scores,
                 )?;
 
                 let wo = self
                     .weights
                     .tensor(&format!("blk.{global_l}.attn_output.weight"))?;
-                matmul_prequant_q8_parallel(&mut proj_buf, &wo, &attn_out, &mut prequant, seq_len)?;
+                prequant.begin_batch(seq_len, geom.total_q);
+                matmul_prequant_q8_parallel(proj_buf, &wo, attn_out, prequant, seq_len)?;
                 add_bias_if_present(
-                    &mut proj_buf,
+                    proj_buf,
                     self.weights.as_ref(),
                     &format!("blk.{global_l}.attn_output.bias"),
                     h,
@@ -1043,10 +1070,12 @@ impl PipelineStageExecutor {
                 let post_attn = format!("blk.{global_l}.post_attention_norm.weight");
                 if self.weights.contains_tensor(&post_attn) {
                     let w_pa = load_1d_f32(self.weights.as_ref(), &post_attn, h)?;
-                    let tmp = proj_buf.clone();
+                    norm_tmp.resize(proj_buf.len(), 0.0_f32);
+                    let tmp = &mut norm_tmp[..proj_buf.len()];
+                    tmp.copy_from_slice(proj_buf);
                     apply_norm_rows(
-                        &mut proj_buf,
-                        &tmp,
+                        proj_buf,
+                        tmp,
                         &w_pa,
                         h,
                         seq_len,
@@ -1054,7 +1083,7 @@ impl PipelineStageExecutor {
                         geom.is_gemma,
                     )?;
                 }
-                for (dst, &p) in hidden.iter_mut().zip(&proj_buf) {
+                for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
                     *dst += p;
                 }
 
@@ -1064,7 +1093,7 @@ impl PipelineStageExecutor {
                     h,
                 )?;
                 apply_norm_rows(
-                    &mut norm_buf,
+                    norm_buf,
                     &hidden,
                     &w_ffn_norm,
                     h,
@@ -1073,35 +1102,20 @@ impl PipelineStageExecutor {
                     geom.is_gemma,
                 )?;
 
+                prequant.begin_batch(seq_len, h);
                 let gate_name = format!("blk.{global_l}.ffn_gate.weight");
                 let up_name = format!("blk.{global_l}.ffn_up.weight");
                 if self.weights.contains_tensor(&gate_name) {
                     let wg = self.weights.tensor(&gate_name)?;
                     let wu = self.weights.tensor(&up_name)?;
-                    matmul_prequant_q8_parallel(
-                        &mut gate_buf,
-                        &wg,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
-                    matmul_prequant_q8_parallel(
-                        &mut up_buf,
-                        &wu,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
+                    matmul_prequant_q8_parallel(gate_buf, &wg, norm_buf, prequant, seq_len)?;
+                    matmul_prequant_q8_parallel(up_buf, &wu, norm_buf, prequant, seq_len)?;
                 } else {
                     let wu = self.weights.tensor(&up_name)?;
-                    let mut fused = vec![0.0_f32; seq_len * geom.ffn_dim * 2];
-                    matmul_prequant_q8_parallel(
-                        &mut fused,
-                        &wu,
-                        &norm_buf,
-                        &mut prequant,
-                        seq_len,
-                    )?;
+                    let fused_len = seq_len * geom.ffn_dim * 2;
+                    fused_tmp.resize(fused_len, 0.0_f32);
+                    let fused = &mut fused_tmp[..fused_len];
+                    matmul_prequant_q8_parallel(fused, &wu, norm_buf, prequant, seq_len)?;
                     for t in 0..seq_len {
                         let row = &fused[t * geom.ffn_dim * 2..(t + 1) * geom.ffn_dim * 2];
                         gate_buf[t * geom.ffn_dim..(t + 1) * geom.ffn_dim]
@@ -1111,24 +1125,27 @@ impl PipelineStageExecutor {
                     }
                 }
                 if geom.is_gemma {
-                    gelu_f32(&mut act_buf, &gate_buf)?;
-                    for (a, &u) in act_buf.iter_mut().zip(&up_buf) {
+                    gelu_f32(act_buf, gate_buf)?;
+                    for (a, &u) in act_buf.iter_mut().zip(up_buf.iter()) {
                         *a *= u;
                     }
                 } else {
-                    swiglu_f32(&mut act_buf, &gate_buf, &up_buf)?;
+                    swiglu_f32(act_buf, gate_buf, up_buf)?;
                 }
                 let wd = self
                     .weights
                     .tensor(&format!("blk.{global_l}.ffn_down.weight"))?;
-                matmul_prequant_q8_parallel(&mut proj_buf, &wd, &act_buf, &mut prequant, seq_len)?;
+                prequant.begin_batch(seq_len, geom.ffn_dim);
+                matmul_prequant_q8_parallel(proj_buf, &wd, act_buf, prequant, seq_len)?;
                 let post_ffw = format!("blk.{global_l}.post_ffw_norm.weight");
                 if self.weights.contains_tensor(&post_ffw) {
                     let w_pf = load_1d_f32(self.weights.as_ref(), &post_ffw, h)?;
-                    let tmp = proj_buf.clone();
+                    norm_tmp.resize(proj_buf.len(), 0.0_f32);
+                    let tmp = &mut norm_tmp[..proj_buf.len()];
+                    tmp.copy_from_slice(proj_buf);
                     apply_norm_rows(
-                        &mut proj_buf,
-                        &tmp,
+                        proj_buf,
+                        tmp,
                         &w_pf,
                         h,
                         seq_len,
@@ -1136,7 +1153,7 @@ impl PipelineStageExecutor {
                         geom.is_gemma,
                     )?;
                 }
-                for (dst, &p) in hidden.iter_mut().zip(&proj_buf) {
+                for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
                     *dst += p;
                 }
             }
@@ -1146,10 +1163,11 @@ impl PipelineStageExecutor {
             }
 
             let last_hidden = &hidden[(seq_len - 1) * h..seq_len * h];
-            let mut final_norm = vec![0.0_f32; h];
+            final_norm.resize(h, 0.0_f32);
+            let fn_buf = &mut final_norm[..h];
             let w_out_norm = load_1d_f32(self.weights.as_ref(), "output_norm.weight", h)?;
             apply_norm_rows(
-                &mut final_norm,
+                fn_buf,
                 last_hidden,
                 &w_out_norm,
                 h,
@@ -1164,7 +1182,8 @@ impl PipelineStageExecutor {
                 self.weights.tensor("token_embd.weight")?
             };
             let mut logits = vec![0.0_f32; geom.vocab_size];
-            matmul_prequant_q8_parallel(&mut logits, &out_tensor, &final_norm, &mut prequant, 1)?;
+            prequant.begin_batch(1, h);
+            matmul_prequant_q8_parallel(&mut logits, &out_tensor, fn_buf, prequant, 1)?;
             Ok(StageOutput::Logits(logits))
         }
     }

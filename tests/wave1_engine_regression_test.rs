@@ -1734,8 +1734,8 @@ fn test_issue_188_phase_placement_reports_concrete_resolved_policy_and_real_clus
         "--json",
     ]);
 
-    // Wave 3 (#160): Auto / `--cluster both --split phase` routes dense Llama models onto
-    // A100Only when A100 + XSMTVDotII is online.
+    // M14 (#404): Explicit `--cluster both --split phase` resolves to
+    // `A100PrefillX100Decode`, matching `bench::build_plan` (`PlacementPlan::phase(A100, X100)`).
     assert_eq!(
         llama_report["placement_prefill"]["matmul"][0]["cluster"].as_str(),
         Some("a100")
@@ -1746,24 +1746,24 @@ fn test_issue_188_phase_placement_reports_concrete_resolved_policy_and_real_clus
     );
     assert_eq!(
         llama_report["placement_decode"]["matmul"][0]["cluster"].as_str(),
-        Some("a100")
+        Some("x100")
     );
     assert_eq!(
         llama_report["placement_decode"]["vector"].as_str(),
-        Some("a100")
+        Some("x100")
     );
     let llama_mask = llama_report["matmul_cpu_mask"]
         .as_u64()
         .expect("llama matmul_cpu_mask");
-    assert_eq!(
+    assert_ne!(
         llama_mask & 0x00FF,
         0,
-        "llama auto/phase on A100+IME must not execute on X100 cores (mask={llama_mask:#x})"
+        "llama phase split must observe X100 decode core bits (mask={llama_mask:#x})"
     );
     assert_ne!(
         llama_mask & 0xFF00,
         0,
-        "llama auto/phase on A100+IME must observe A100 core bits (mask={llama_mask:#x})"
+        "llama phase split must observe A100 prefill core bits (mask={llama_mask:#x})"
     );
 
     // Explicit cross-cluster phase policies still split prefill & decode across X100 and A100
@@ -1816,9 +1816,9 @@ fn test_issue_188_phase_placement_reports_concrete_resolved_policy_and_real_clus
     }
 
     let bitnet_file = TempGgufFile::write("issue188_bitnet", &build_bitnet_i2_s_test_gguf());
-    for mode_args in [
-        vec!["--cluster", "both", "--split", "phase"],
-        vec!["--phase-policy", "auto"],
+    for (mode_args, expected_decode, expect_x100) in [
+        (vec!["--cluster", "both", "--split", "phase"], "x100", true),
+        (vec!["--phase-policy", "auto"], "a100", false),
     ] {
         let mut args = vec!["--model", bitnet_file.as_str()];
         args.extend(mode_args);
@@ -1836,21 +1836,29 @@ fn test_issue_188_phase_placement_reports_concrete_resolved_policy_and_real_clus
         );
         assert_eq!(
             bitnet_report["placement_decode"]["matmul"][0]["cluster"].as_str(),
-            Some("a100"),
-            "bitnet {args:?} must resolve decode to a100"
+            Some(expected_decode),
+            "bitnet {args:?} must resolve decode to {expected_decode}"
         );
         assert_eq!(
             bitnet_report["placement_decode"]["vector"].as_str(),
-            Some("a100")
+            Some(expected_decode)
         );
         let bitnet_mask = bitnet_report["matmul_cpu_mask"]
             .as_u64()
             .expect("bitnet matmul_cpu_mask");
-        assert_eq!(
-            bitnet_mask & 0x00FF,
-            0,
-            "bitnet {args:?} must not execute on X100 cores (mask={bitnet_mask:#x})"
-        );
+        if expect_x100 {
+            assert_ne!(
+                bitnet_mask & 0x00FF,
+                0,
+                "bitnet {args:?} must observe X100 decode core bits (mask={bitnet_mask:#x})"
+            );
+        } else {
+            assert_eq!(
+                bitnet_mask & 0x00FF,
+                0,
+                "bitnet {args:?} must not execute on X100 cores (mask={bitnet_mask:#x})"
+            );
+        }
         assert_ne!(
             bitnet_mask & 0xFF00,
             0,

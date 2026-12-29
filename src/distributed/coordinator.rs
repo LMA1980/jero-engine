@@ -279,7 +279,9 @@ impl PeerClient {
         is_prefill: bool,
         tokens: &[u32],
         hidden: &[f32],
-    ) -> Result<StageOutput, K3Error> {
+    ) -> Result<(StageOutput, u64, f64), K3Error> {
+        let req_bytes = f32_slice_to_le_bytes(hidden);
+        let tx_bytes = req_bytes.len() as u64;
         let req = ForwardStageRequest {
             session_id,
             seq_pos: u32::try_from(seq_pos).unwrap_or(u32::MAX),
@@ -288,8 +290,9 @@ impl PeerClient {
             layer_start: self.hello.layer_start,
             layer_end: self.hello.layer_end,
             tokens: tokens.to_vec(),
-            hidden_le_bytes: f32_slice_to_le_bytes(hidden),
+            hidden_le_bytes: req_bytes,
         };
+        let t0 = Instant::now();
         write_rpc_frame(&mut self.stream, &RpcEnvelope::ForwardStageReq(req))
             .await
             .map_err(|e| K3Error::CapabilityMismatch {
@@ -298,13 +301,19 @@ impl PeerClient {
             })?;
         match read_rpc_frame(&mut self.stream).await {
             Ok(Some(RpcEnvelope::ForwardStageResp(resp))) if resp.status == 0 => {
+                let rtt_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let total_bytes = tx_bytes.saturating_add(resp.payload_le_bytes.len() as u64);
                 match resp.output_kind {
-                    STAGE_OUTPUT_HIDDEN => Ok(StageOutput::Hidden(bytes_le_to_f32_vec(
-                        &resp.payload_le_bytes,
-                    )?)),
-                    STAGE_OUTPUT_LOGITS => Ok(StageOutput::Logits(bytes_le_to_f32_vec(
-                        &resp.payload_le_bytes,
-                    )?)),
+                    STAGE_OUTPUT_HIDDEN => Ok((
+                        StageOutput::Hidden(bytes_le_to_f32_vec(&resp.payload_le_bytes)?),
+                        total_bytes,
+                        rtt_ms,
+                    )),
+                    STAGE_OUTPUT_LOGITS => Ok((
+                        StageOutput::Logits(bytes_le_to_f32_vec(&resp.payload_le_bytes)?),
+                        total_bytes,
+                        rtt_ms,
+                    )),
                     STAGE_OUTPUT_SAMPLED_TOKEN => Err(K3Error::CapabilityMismatch {
                         architecture: "distributed_rpc".to_owned(),
                         reason: "unexpected sampled-token-only stage output".to_owned(),
@@ -404,6 +413,10 @@ pub struct DistributedGenerationResult {
     pub mode: String,
     /// Verified peer hardware descriptions.
     pub peer_summaries: Vec<String>,
+    /// Median per-token RPC round-trip latency in milliseconds (decode steps only).
+    pub rpc_roundtrip_ms_p50: f64,
+    /// Mean payload bytes exchanged per decode step (`tx + rx`).
+    pub bytes_per_token: u64,
 }
 
 /// Active coordinator connected to one or more remote RPC stage nodes.
@@ -530,7 +543,7 @@ impl DistributedCoordinator {
         seq_len: usize,
         is_prefill: bool,
         tokens: &[u32],
-    ) -> Result<Vec<f32>, K3Error> {
+    ) -> Result<(Vec<f32>, u64, f64), K3Error> {
         let local = self
             .local_stage
             .as_mut()
@@ -539,6 +552,8 @@ impl DistributedCoordinator {
                 reason: "missing local stage executor in pipeline mode".to_owned(),
             })?;
         let mut stage_out = local.execute_stage(pos, seq_len, is_prefill, tokens, &[])?;
+        let mut step_bytes = 0_u64;
+        let mut step_rtt_ms = 0.0_f64;
         for peer in &mut self.peers {
             let hidden = match stage_out {
                 StageOutput::Hidden(h) => h,
@@ -549,12 +564,15 @@ impl DistributedCoordinator {
                     });
                 }
             };
-            stage_out = peer
+            let (out, bytes, rtt) = peer
                 .forward_stage(session_id, pos, seq_len, is_prefill, tokens, &hidden)
                 .await?;
+            stage_out = out;
+            step_bytes = step_bytes.saturating_add(bytes);
+            step_rtt_ms += rtt;
         }
         match stage_out {
-            StageOutput::Logits(l) => Ok(l),
+            StageOutput::Logits(l) => Ok((l, step_bytes, step_rtt_ms)),
             StageOutput::Hidden(_) => Err(K3Error::CapabilityMismatch {
                 architecture: "distributed".to_owned(),
                 reason: "terminal pipeline stage did not return logits".to_owned(),
@@ -566,6 +584,10 @@ impl DistributedCoordinator {
     ///
     /// # Errors
     /// Returns [`K3Error`] on RPC failure, context overflow, or invalid stage outputs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates remote-full vs pipeline session open, prefill, decode, and RPC metrics"
+    )]
     pub async fn generate_tokens(
         &mut self,
         prompt_tokens: &[u32],
@@ -604,6 +626,8 @@ impl DistributedCoordinator {
                 decode_ms: decode_us as f64 / 1000.0,
                 mode: "remote-full".to_owned(),
                 peer_summaries,
+                rpc_roundtrip_ms_p50: 0.0,
+                bytes_per_token: 0,
             });
         }
 
@@ -620,7 +644,7 @@ impl DistributedCoordinator {
         }
 
         let prefill_start = Instant::now();
-        let mut logits = self
+        let (mut logits, _pf_bytes, _pf_rtt) = self
             .forward_pipeline_step(session_id, 0, prompt_tokens.len(), true, prompt_tokens)
             .await?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -629,6 +653,8 @@ impl DistributedCoordinator {
         let mut generated = Vec::new();
         let mut stop_reason = StopReason::MaxTokens;
         let mut pos = prompt_tokens.len();
+        let mut rpc_rtts = Vec::with_capacity(max_tokens);
+        let mut rpc_bytes_total = 0_u64;
         let decode_start = Instant::now();
 
         if max_tokens > 0 {
@@ -643,14 +669,28 @@ impl DistributedCoordinator {
                     stop_reason = StopReason::MaxTokens;
                     break;
                 }
-                logits = self
+                let (next_logits, step_bytes, step_rtt) = self
                     .forward_pipeline_step(session_id, pos, 1, false, &[next_tok])
                     .await?;
+                logits = next_logits;
+                rpc_bytes_total = rpc_bytes_total.saturating_add(step_bytes);
+                rpc_rtts.push(step_rtt);
                 pos += 1;
                 next_tok = sample_greedy_argmax(&logits).unwrap_or(0);
             }
         }
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+        let rpc_roundtrip_ms_p50 = if rpc_rtts.is_empty() {
+            0.0
+        } else {
+            rpc_rtts.sort_by(f64::total_cmp);
+            rpc_rtts[rpc_rtts.len() / 2]
+        };
+        let bytes_per_token = if rpc_rtts.is_empty() {
+            0
+        } else {
+            rpc_bytes_total / (rpc_rtts.len() as u64)
+        };
         let text = self.tokenizer.decode(&generated);
 
         Ok(DistributedGenerationResult {
@@ -661,6 +701,8 @@ impl DistributedCoordinator {
             decode_ms,
             mode: "pipeline".to_owned(),
             peer_summaries,
+            rpc_roundtrip_ms_p50,
+            bytes_per_token,
         })
     }
 }
@@ -747,6 +789,8 @@ pub async fn run_distributed<W: Write>(
             "prefill_ms": res.prefill_ms,
             "decode_ms": res.decode_ms,
             "tokens_per_sec": tok_per_sec,
+            "rpc_roundtrip_ms_p50": res.rpc_roundtrip_ms_p50,
+            "bytes_per_token": res.bytes_per_token,
         });
         let _ = writeln!(out, "{payload}");
     } else {
