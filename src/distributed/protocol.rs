@@ -314,11 +314,23 @@ pub fn global_rpc_fory() -> &'static Fory {
 /// Encodes an `f32` slice into little-endian IEEE-754 bytes for cross-ISA transport.
 #[must_use]
 pub fn f32_slice_to_le_bytes(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len().saturating_mul(4));
-    for &v in values {
-        out.extend_from_slice(&v.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        let byte_len = values.len().saturating_mul(size_of::<f32>());
+        let mut out = vec![0_u8; byte_len];
+        // SAFETY: `f32` is plain-old-data with no padding bytes; little-endian layout matches wire order.
+        let src = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u8>(), byte_len) };
+        out.copy_from_slice(src);
+        out
     }
-    out
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(values.len().saturating_mul(4));
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
 }
 
 /// Decodes little-endian IEEE-754 bytes into an `f32` vector, failing closed on unaligned lengths.
@@ -335,11 +347,24 @@ pub fn bytes_le_to_f32_vec(bytes: &[u8]) -> Result<Vec<f32>, K3Error> {
             ),
         });
     }
-    let mut out = Vec::with_capacity(bytes.len() / 4);
-    for chunk in bytes.as_chunks::<4>().0 {
-        out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+    let count = bytes.len() / 4;
+    #[cfg(target_endian = "little")]
+    {
+        let mut out = vec![0.0_f32; count];
+        // SAFETY: `out` is aligned and writable for `bytes.len()` bytes; `copy_from_slice` allows unaligned `bytes`.
+        let dst =
+            unsafe { core::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), bytes.len()) };
+        dst.copy_from_slice(bytes);
+        Ok(out)
     }
-    Ok(out)
+    #[cfg(not(target_endian = "little"))]
+    {
+        let mut out = Vec::with_capacity(count);
+        for chunk in bytes.as_chunks::<4>().0 {
+            out.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+        Ok(out)
+    }
 }
 
 fn serialize_envelope(msg: &RpcEnvelope) -> Result<Vec<u8>, io::Error> {

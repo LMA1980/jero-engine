@@ -744,6 +744,7 @@ fn resolve_engine_policy(
     effective_mask: u64,
 ) -> ClusterPhasePolicy {
     let requested = match split {
+        Some(SplitStrategy::Phase) => ClusterPhasePolicy::A100PrefillX100Decode,
         Some(SplitStrategy::Row) => ClusterPhasePolicy::RowSplit,
         _ => ClusterPhasePolicy::Auto,
     };
@@ -2172,6 +2173,18 @@ mod tests {
         ];
         let err4 = DiagConfig::parse_args(args4.into_iter()).unwrap_err();
         assert!(err4.contains("at least 3"));
+    }
+
+    #[test]
+    fn test_resolve_engine_policy_maps_phase_split_to_a100_prefill_x100_decode() {
+        assert_eq!(
+            resolve_engine_policy(Some(SplitStrategy::Phase), "llama", 21, 0xFFFF),
+            ClusterPhasePolicy::A100PrefillX100Decode
+        );
+        assert_eq!(
+            resolve_engine_policy(Some(SplitStrategy::Row), "llama", 21, 0xFFFF),
+            ClusterPhasePolicy::RowSplit
+        );
     }
 
     #[test]
