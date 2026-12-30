@@ -420,6 +420,8 @@ pub struct PipelineStageExecutor {
     vocab_size: usize,
     transformer_geom: Option<TransformerGeom>,
     kv_arena: SingleSlotKvArena,
+    dirty_tokens: usize,
+    engine: SinglePromptEngine,
     #[cfg(feature = "jero-kernels-rvv")]
     scratch: ShardScratch,
 }
@@ -467,6 +469,8 @@ impl PipelineStageExecutor {
             vocab_size,
             transformer_geom,
             kv_arena,
+            dirty_tokens: n_ctx,
+            engine: SinglePromptEngine::new(),
             #[cfg(feature = "jero-kernels-rvv")]
             scratch: ShardScratch::default(),
         })
@@ -514,12 +518,41 @@ impl PipelineStageExecutor {
         size_of_val(self.kv_arena.as_slice())
     }
 
-    /// Zeroes cached KV state for a fresh sequence.
+    /// Zeroes cached KV state written since the prior reset (bounded by `dirty_tokens`).
     pub fn reset_kv(&mut self) {
-        self.kv_arena.as_mut_slice().fill(0.0);
+        let dirty = self.dirty_tokens.min(self.n_ctx);
+        if dirty == 0 {
+            return;
+        }
+        if dirty >= self.n_ctx {
+            self.kv_arena.as_mut_slice().fill(0.0);
+            self.dirty_tokens = 0;
+            return;
+        }
+        if let Some(geom) = self.transformer_geom {
+            let local_layers = self.range.len();
+            let layer_kv_stride = 2 * self.n_ctx * geom.total_kv;
+            let k_clear = dirty * geom.total_kv;
+            let kv_slice = self.kv_arena.as_mut_slice();
+            for local_l in 0..local_layers {
+                let l_base = local_l * layer_kv_stride;
+                let k_end = (l_base + k_clear).min(kv_slice.len());
+                if l_base < k_end {
+                    kv_slice[l_base..k_end].fill(0.0);
+                }
+                let v_base = l_base + self.n_ctx * geom.total_kv;
+                let v_end = (v_base + k_clear).min(kv_slice.len());
+                if v_base < v_end {
+                    kv_slice[v_base..v_end].fill(0.0);
+                }
+            }
+        } else {
+            self.kv_arena.as_mut_slice().fill(0.0);
+        }
+        self.dirty_tokens = 0;
     }
 
-    /// Runs one stage forward pass (`prefill` or `decode`) over `self.range`.
+    /// Runs one stage forward pass (`prefill` or `decode`) over `self.range` inline.
     ///
     /// # Errors
     /// Returns [`K3Error`] on bounds mismatch, unsupported architecture/feature, or tensor error.
@@ -531,12 +564,56 @@ impl PipelineStageExecutor {
         tokens: &[u32],
         input_hidden: &[f32],
     ) -> Result<StageOutput, K3Error> {
+        self.execute_stage_with_pool(
+            seq_pos,
+            seq_len,
+            is_prefill,
+            tokens,
+            input_hidden,
+            None,
+            None,
+        )
+    }
+
+    /// Runs one stage forward pass over `active_range` (defaulting to `self.range`), optionally
+    /// installed onto `pool` so Rayon kernels parallelize across all pinned cores.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] on bounds mismatch, invalid sub-range, or tensor error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn execute_stage_with_pool(
+        &mut self,
+        seq_pos: usize,
+        seq_len: usize,
+        is_prefill: bool,
+        tokens: &[u32],
+        input_hidden: &[f32],
+        active_range: Option<LayerRange>,
+        pool: Option<&WorkerPool>,
+    ) -> Result<StageOutput, K3Error> {
         if seq_len == 0 || seq_pos.saturating_add(seq_len) > self.n_ctx {
             return Err(K3Error::ContextLengthExceeded {
                 requested_tokens: seq_pos.saturating_add(seq_len),
                 max_context_tokens: self.n_ctx,
             });
         }
+        let sub_range = active_range.unwrap_or(self.range);
+        if sub_range.start < self.range.start
+            || sub_range.end > self.range.end
+            || sub_range.start >= sub_range.end
+        {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.arch.clone(),
+                reason: format!(
+                    "requested stage sub-range {}..{} is outside hosted range {}",
+                    sub_range.start,
+                    sub_range.end,
+                    self.range.format_spec()
+                ),
+            });
+        }
+        self.dirty_tokens = self.dirty_tokens.max(seq_pos.saturating_add(seq_len));
+
         if self.arch == "synthetic" {
             return self.execute_synthetic_stage(
                 seq_pos,
@@ -544,10 +621,11 @@ impl PipelineStageExecutor {
                 is_prefill,
                 tokens,
                 input_hidden,
+                sub_range,
             );
         }
-        if self.range.start == 0 && self.range.end == self.total_layers {
-            return self.execute_full_recipe_stage(seq_pos, is_prefill, tokens);
+        if sub_range.start == 0 && sub_range.end == self.total_layers {
+            return self.execute_full_recipe_stage(seq_pos, is_prefill, tokens, pool);
         }
         let geom = self
             .transformer_geom
@@ -555,10 +633,19 @@ impl PipelineStageExecutor {
                 architecture: self.arch.clone(),
                 reason: "missing transformer geometry for partial layer shard".to_owned(),
             })?;
-        self.execute_transformer_shard(geom, seq_pos, seq_len, tokens, input_hidden)
+        self.execute_transformer_shard(
+            geom,
+            seq_pos,
+            seq_len,
+            tokens,
+            input_hidden,
+            sub_range,
+            pool,
+        )
     }
 
-    /// Executes full end-to-end greedy generation on this node (`--remote-full`).
+    /// Executes full end-to-end greedy generation on this node (`--remote-full`) reusing the
+    /// persistent [`SinglePromptEngine`] and [`ModelView`] across requests.
     ///
     /// # Errors
     /// Returns [`K3Error`] if this executor does not host `0..total_layers` or execution fails.
@@ -568,6 +655,29 @@ impl PipelineStageExecutor {
         max_tokens: usize,
         stop_token_ids: &[u32],
         ignore_eos: bool,
+        pool: &WorkerPool,
+    ) -> Result<RemoteGenerationOutcome, K3Error> {
+        self.generate_full_with_penalty(
+            prompt_tokens,
+            max_tokens,
+            stop_token_ids,
+            ignore_eos,
+            1000,
+            pool,
+        )
+    }
+
+    /// Executes full end-to-end greedy generation with an optional repetition penalty in milli-units.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] if this executor does not host `0..total_layers` or execution fails.
+    pub fn generate_full_with_penalty(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        stop_token_ids: &[u32],
+        ignore_eos: bool,
+        repeat_penalty_millis: u32,
         pool: &WorkerPool,
     ) -> Result<RemoteGenerationOutcome, K3Error> {
         if self.range.start != 0 || self.range.end != self.total_layers {
@@ -581,56 +691,41 @@ impl PipelineStageExecutor {
             });
         }
         self.reset_kv();
-        let mut gen_cfg = GenerationConfig::new();
+        let mut gen_cfg = GenerationConfig::new()
+            .with_ignore_eos(ignore_eos)
+            .with_repeat_penalty_millis(repeat_penalty_millis, 64);
         if !ignore_eos {
             gen_cfg = gen_cfg.with_stop_token_ids(stop_token_ids.iter().copied());
         }
-        let mut engine = SinglePromptEngine::new().with_generation_config(gen_cfg);
-
-        let prefill_start = std::time::Instant::now();
-        let (_logits, mut next_tok, mut pos) = engine.prefill_step_with_pool(
+        self.engine.set_generation_config(gen_cfg);
+        let model_view = self.weights.model_view();
+        let summary = self.engine.evaluate_prompt_with_pool(
             self.recipe.as_ref(),
-            self.weights.as_ref(),
+            &model_view,
             &mut self.kv_arena,
             Some(pool),
             prompt_tokens,
-            0,
             self.vocab_size,
+            max_tokens,
+            |_tok| Ok(crate::engine::StreamAction::Continue),
         )?;
-        let prefill_micros = u64::try_from(prefill_start.elapsed().as_micros()).unwrap_or(u64::MAX);
-
-        let mut generated = Vec::new();
-        let mut stop_reason = StopReason::MaxTokens;
-        let decode_start = std::time::Instant::now();
-        if max_tokens > 0 {
-            for _step in 0..max_tokens {
-                generated.push(next_tok);
-                if !ignore_eos && stop_token_ids.contains(&next_tok) {
-                    stop_reason = StopReason::EosToken { token_id: next_tok };
-                    break;
-                }
-                if generated.len() >= max_tokens || pos >= self.n_ctx {
-                    stop_reason = StopReason::MaxTokens;
-                    break;
-                }
-                let (_logits, sampled, next_pos) = engine.decode_step_with_pool(
-                    self.recipe.as_ref(),
-                    self.weights.as_ref(),
-                    &mut self.kv_arena,
-                    Some(pool),
-                    next_tok,
-                    pos,
-                    self.vocab_size,
-                )?;
-                next_tok = sampled;
-                pos = next_pos;
-            }
-        }
-        let decode_micros = u64::try_from(decode_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.dirty_tokens = self.dirty_tokens.max(summary.final_position);
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative ms durations fit cleanly in u64 micros"
+        )]
+        let prefill_micros = (summary.timing.prefill_ms.max(0.0) * 1000.0).round() as u64;
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "non-negative ms durations fit cleanly in u64 micros"
+        )]
+        let decode_micros = (summary.timing.decode_ms.max(0.0) * 1000.0).round() as u64;
 
         Ok(RemoteGenerationOutcome {
-            tokens: generated,
-            stop_reason,
+            tokens: summary.generated_tokens,
+            stop_reason: summary.timing.stop_reason,
             prefill_micros,
             decode_micros,
         })
@@ -641,34 +736,38 @@ impl PipelineStageExecutor {
         seq_pos: usize,
         is_prefill: bool,
         tokens: &[u32],
+        pool: Option<&WorkerPool>,
     ) -> Result<StageOutput, K3Error> {
-        let mut engine = SinglePromptEngine::new();
         let logits = if is_prefill || seq_pos == 0 {
             self.reset_kv();
-            let (l, _tok, _pos) = engine.prefill_step_with_pool(
+            let model_view = self.weights.model_view();
+            let (l, _tok, end_pos) = self.engine.prefill_step_with_pool(
                 self.recipe.as_ref(),
-                self.weights.as_ref(),
+                &model_view,
                 &mut self.kv_arena,
-                None,
+                pool,
                 tokens,
                 0,
                 self.vocab_size,
             )?;
+            self.dirty_tokens = self.dirty_tokens.max(end_pos);
             l
         } else {
+            let model_view = self.weights.model_view();
             let tok = *tokens.last().ok_or_else(|| K3Error::CapabilityMismatch {
                 architecture: self.arch.clone(),
                 reason: "decode stage requires a token".to_owned(),
             })?;
-            let (l, _tok, _pos) = engine.decode_step_with_pool(
+            let (l, _tok, end_pos) = self.engine.decode_step_with_pool(
                 self.recipe.as_ref(),
-                self.weights.as_ref(),
+                &model_view,
                 &mut self.kv_arena,
-                None,
+                pool,
                 tok,
                 seq_pos,
                 self.vocab_size,
             )?;
+            self.dirty_tokens = self.dirty_tokens.max(end_pos);
             l
         };
         Ok(StageOutput::Logits(logits))
@@ -681,6 +780,7 @@ impl PipelineStageExecutor {
         is_prefill: bool,
         tokens: &[u32],
         input_hidden: &[f32],
+        sub_range: LayerRange,
     ) -> Result<StageOutput, K3Error> {
         if tokens.len() < seq_len {
             return Err(K3Error::CapabilityMismatch {
@@ -696,7 +796,7 @@ impl PipelineStageExecutor {
 
         for (offset, &tok) in tokens.iter().take(seq_len).enumerate() {
             let pos = seq_pos + offset;
-            let norm_out = if self.range.start == 0 {
+            let norm_out = if sub_range.start == 0 {
                 synthetic_token_features(tok, self.weights.as_ref())?
             } else {
                 if input_hidden.len() < (offset + 1) * 16 {
@@ -704,7 +804,7 @@ impl PipelineStageExecutor {
                         architecture: "synthetic".to_owned(),
                         reason: format!(
                             "synthetic stage {}..{} missing hidden input for token offset {offset}",
-                            self.range.start, self.range.end
+                            sub_range.start, sub_range.end
                         ),
                     });
                 }
@@ -714,8 +814,8 @@ impl PipelineStageExecutor {
             };
 
             // Update stage-local KV cache slots using global layer index offsets.
-            for local_l in 0..local_layers {
-                let global_l = self.range.start + local_l;
+            for global_l in sub_range.start..sub_range.end {
+                let local_l = global_l - self.range.start;
                 #[expect(clippy::cast_precision_loss, reason = "small layer count fits in f32")]
                 let layer_offset = (global_l as f32) * 0.01;
                 let base = pos * stride_per_token + local_l * 16;
@@ -728,7 +828,7 @@ impl PipelineStageExecutor {
                 }
             }
 
-            if self.range.start == 0 {
+            if sub_range.start == 0 {
                 let end_pos = pos + 1;
                 let k_len = end_pos * 8;
                 let mut k_valid = Vec::with_capacity(k_len);
@@ -756,11 +856,11 @@ impl PipelineStageExecutor {
             last_norm = norm_out;
         }
 
-        if self.range.end < self.total_layers {
+        if sub_range.end < self.total_layers {
             let mut out = vec![0.0_f32; seq_len * 16];
             for offset in 0..seq_len {
                 out[offset * 16..(offset + 1) * 16].copy_from_slice(&last_norm);
-                if self.range.start == 0 {
+                if sub_range.start == 0 {
                     out[offset * 16] = last_bias;
                 }
             }
@@ -779,7 +879,7 @@ impl PipelineStageExecutor {
         Ok(StageOutput::Logits(logits))
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn execute_transformer_shard(
         &mut self,
         geom: TransformerGeom,
@@ -787,10 +887,20 @@ impl PipelineStageExecutor {
         seq_len: usize,
         tokens: &[u32],
         input_hidden: &[f32],
+        sub_range: LayerRange,
+        pool: Option<&WorkerPool>,
     ) -> Result<StageOutput, K3Error> {
         #[cfg(not(feature = "jero-kernels-rvv"))]
         {
-            let _ = (geom, seq_pos, seq_len, tokens, input_hidden);
+            let _ = (
+                geom,
+                seq_pos,
+                seq_len,
+                tokens,
+                input_hidden,
+                sub_range,
+                pool,
+            );
             Err(K3Error::CapabilityMismatch {
                 architecture: self.arch.clone(),
                 reason: "partial transformer pipeline sharding requires feature 'jero-kernels-rvv'"
@@ -799,392 +909,396 @@ impl PipelineStageExecutor {
         }
         #[cfg(feature = "jero-kernels-rvv")]
         {
-            let h = geom.hidden_dim;
-            let mut hidden = if self.range.start == 0 {
-                if tokens.len() < seq_len {
-                    return Err(K3Error::CapabilityMismatch {
-                        architecture: self.arch.clone(),
-                        reason: format!("expected {seq_len} input tokens, got {}", tokens.len()),
-                    });
-                }
-                let emb = self.weights.tensor("token_embd.weight")?;
-                let mut buf = vec![0.0_f32; seq_len * h];
-                #[expect(clippy::cast_precision_loss, reason = "hidden_dim fits cleanly in f32")]
-                let emb_scale = (h as f32).sqrt();
-                for (tok_idx, &tok_id) in tokens.iter().take(seq_len).enumerate() {
-                    let row = usize::try_from(tok_id).unwrap_or(0);
-                    let dst = &mut buf[tok_idx * h..(tok_idx + 1) * h];
-                    dequantize_token_row(&emb, row, dst)?;
-                    if geom.embed_scale_sqrt {
-                        for v in dst.iter_mut() {
-                            *v *= emb_scale;
+            let weights = &self.weights;
+            let hosted_start = self.range.start;
+            let total_layers = self.total_layers;
+            let n_ctx = self.n_ctx;
+            let arch = &self.arch;
+            let kv_all = self.kv_arena.as_mut_slice();
+            let sc = &mut self.scratch;
+            let mut run_inner = || -> Result<StageOutput, K3Error> {
+                let h = geom.hidden_dim;
+                let mut hidden = if sub_range.start == 0 {
+                    if tokens.len() < seq_len {
+                        return Err(K3Error::CapabilityMismatch {
+                            architecture: arch.clone(),
+                            reason: format!(
+                                "expected {seq_len} input tokens, got {}",
+                                tokens.len()
+                            ),
+                        });
+                    }
+                    let emb = weights.tensor("token_embd.weight")?;
+                    let mut buf = vec![0.0_f32; seq_len * h];
+                    #[expect(
+                        clippy::cast_precision_loss,
+                        reason = "hidden_dim fits cleanly in f32"
+                    )]
+                    let emb_scale = (h as f32).sqrt();
+                    for (tok_idx, &tok_id) in tokens.iter().take(seq_len).enumerate() {
+                        let row = usize::try_from(tok_id).unwrap_or(0);
+                        let dst = &mut buf[tok_idx * h..(tok_idx + 1) * h];
+                        dequantize_token_row(&emb, row, dst)?;
+                        if geom.embed_scale_sqrt {
+                            for v in dst.iter_mut() {
+                                *v *= emb_scale;
+                            }
                         }
                     }
-                }
-                buf
-            } else {
-                let req = seq_len.saturating_mul(h);
-                if input_hidden.len() != req {
-                    return Err(K3Error::CapabilityMismatch {
-                        architecture: self.arch.clone(),
-                        reason: format!(
-                            "stage {}..{} expected {req} hidden floats, got {}",
-                            self.range.start,
-                            self.range.end,
-                            input_hidden.len()
-                        ),
-                    });
-                }
-                input_hidden.to_vec()
-            };
-
-            let end_pos = seq_pos + seq_len;
-            let inv_freq = precompute_rope_inv_freq(geom.head_dim, geom.rope_theta, None, end_pos)?;
-            let half_rot = geom.head_dim / 2;
-            let rope_type = if geom.use_neox_rope {
-                RopeType::NeoX
-            } else {
-                RopeType::Norm
-            };
-            let sc = &mut self.scratch;
-            sc.rope_cos.resize(half_rot, 0.0_f32);
-            sc.rope_sin.resize(half_rot, 0.0_f32);
-            sc.norm_buf.resize(seq_len * h, 0.0_f32);
-            sc.q_buf.resize(seq_len * geom.total_q, 0.0_f32);
-            sc.k_buf.resize(seq_len * geom.total_kv, 0.0_f32);
-            sc.v_buf.resize(seq_len * geom.total_kv, 0.0_f32);
-            sc.attn_out.resize(seq_len * geom.total_q, 0.0_f32);
-            sc.proj_buf.resize(seq_len * h, 0.0_f32);
-            sc.gate_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
-            sc.up_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
-            sc.act_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
-            sc.scores.resize(end_pos, 0.0_f32);
-            let prequant = &mut sc.prequant;
-            let rope_cos = &mut sc.rope_cos[..half_rot];
-            let rope_sin = &mut sc.rope_sin[..half_rot];
-            let norm_buf = &mut sc.norm_buf[..seq_len * h];
-            let q_buf = &mut sc.q_buf[..seq_len * geom.total_q];
-            let k_buf = &mut sc.k_buf[..seq_len * geom.total_kv];
-            let v_buf = &mut sc.v_buf[..seq_len * geom.total_kv];
-            let attn_out = &mut sc.attn_out[..seq_len * geom.total_q];
-            let proj_buf = &mut sc.proj_buf[..seq_len * h];
-            let gate_buf = &mut sc.gate_buf[..seq_len * geom.ffn_dim];
-            let up_buf = &mut sc.up_buf[..seq_len * geom.ffn_dim];
-            let act_buf = &mut sc.act_buf[..seq_len * geom.ffn_dim];
-            let scores = &mut sc.scores[..end_pos];
-            let qkv_tmp = &mut sc.qkv_tmp;
-            let fused_tmp = &mut sc.fused_tmp;
-            let norm_tmp = &mut sc.norm_tmp;
-            let final_norm = &mut sc.final_norm;
-
-            #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
-            let attn_scale = 1.0_f32 / (geom.head_dim as f32).sqrt();
-            let layer_kv_stride = 2 * self.n_ctx * geom.total_kv;
-            let kv_all = self.kv_arena.as_mut_slice();
-
-            for global_l in self.range.start..self.range.end {
-                let local_l = global_l - self.range.start;
-                let w_attn_norm = load_1d_f32(
-                    self.weights.as_ref(),
-                    &format!("blk.{global_l}.attn_norm.weight"),
-                    h,
-                )?;
-                apply_norm_rows(
-                    norm_buf,
-                    &hidden,
-                    &w_attn_norm,
-                    h,
-                    seq_len,
-                    geom.rms_eps,
-                    geom.is_gemma,
-                )?;
-
-                // `PreQuantizedInput` caches by `(m, k)` only: invalidate whenever the activation
-                // buffer contents change so sibling projections never reuse stale quantization.
-                prequant.begin_batch(seq_len, h);
-                let qkv_fused = format!("blk.{global_l}.attn_qkv.weight");
-                if self.weights.contains_tensor(&qkv_fused) {
-                    let w_qkv = self.weights.tensor(&qkv_fused)?;
-                    let qkv_len = seq_len * (geom.total_q + 2 * geom.total_kv);
-                    qkv_tmp.resize(qkv_len, 0.0_f32);
-                    let qkv = &mut qkv_tmp[..qkv_len];
-                    matmul_prequant_q8_parallel(qkv, &w_qkv, norm_buf, prequant, seq_len)?;
-                    let row_w = geom.total_q + 2 * geom.total_kv;
-                    for t in 0..seq_len {
-                        let row = &qkv[t * row_w..(t + 1) * row_w];
-                        q_buf[t * geom.total_q..(t + 1) * geom.total_q]
-                            .copy_from_slice(&row[..geom.total_q]);
-                        k_buf[t * geom.total_kv..(t + 1) * geom.total_kv]
-                            .copy_from_slice(&row[geom.total_q..geom.total_q + geom.total_kv]);
-                        v_buf[t * geom.total_kv..(t + 1) * geom.total_kv]
-                            .copy_from_slice(&row[geom.total_q + geom.total_kv..]);
-                    }
+                    buf
                 } else {
-                    let wq = self
-                        .weights
-                        .tensor(&format!("blk.{global_l}.attn_q.weight"))?;
-                    let wk = self
-                        .weights
-                        .tensor(&format!("blk.{global_l}.attn_k.weight"))?;
-                    let wv = self
-                        .weights
-                        .tensor(&format!("blk.{global_l}.attn_v.weight"))?;
-                    matmul_prequant_q8_parallel(q_buf, &wq, norm_buf, prequant, seq_len)?;
-                    matmul_prequant_q8_parallel(k_buf, &wk, norm_buf, prequant, seq_len)?;
-                    matmul_prequant_q8_parallel(v_buf, &wv, norm_buf, prequant, seq_len)?;
-                    add_bias_if_present(
+                    let req = seq_len.saturating_mul(h);
+                    if input_hidden.len() != req {
+                        return Err(K3Error::CapabilityMismatch {
+                            architecture: arch.clone(),
+                            reason: format!(
+                                "stage {}..{} expected {req} hidden floats, got {}",
+                                sub_range.start,
+                                sub_range.end,
+                                input_hidden.len()
+                            ),
+                        });
+                    }
+                    input_hidden.to_vec()
+                };
+
+                let end_pos = seq_pos + seq_len;
+                let inv_freq =
+                    precompute_rope_inv_freq(geom.head_dim, geom.rope_theta, None, end_pos)?;
+                let half_rot = geom.head_dim / 2;
+                let rope_type = if geom.use_neox_rope {
+                    RopeType::NeoX
+                } else {
+                    RopeType::Norm
+                };
+                sc.rope_cos.resize(half_rot, 0.0_f32);
+                sc.rope_sin.resize(half_rot, 0.0_f32);
+                sc.norm_buf.resize(seq_len * h, 0.0_f32);
+                sc.q_buf.resize(seq_len * geom.total_q, 0.0_f32);
+                sc.k_buf.resize(seq_len * geom.total_kv, 0.0_f32);
+                sc.v_buf.resize(seq_len * geom.total_kv, 0.0_f32);
+                sc.attn_out.resize(seq_len * geom.total_q, 0.0_f32);
+                sc.proj_buf.resize(seq_len * h, 0.0_f32);
+                sc.gate_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+                sc.up_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+                sc.act_buf.resize(seq_len * geom.ffn_dim, 0.0_f32);
+                sc.scores.resize(end_pos, 0.0_f32);
+                let prequant = &mut sc.prequant;
+                let rope_cos = &mut sc.rope_cos[..half_rot];
+                let rope_sin = &mut sc.rope_sin[..half_rot];
+                let norm_buf = &mut sc.norm_buf[..seq_len * h];
+                let q_buf = &mut sc.q_buf[..seq_len * geom.total_q];
+                let k_buf = &mut sc.k_buf[..seq_len * geom.total_kv];
+                let v_buf = &mut sc.v_buf[..seq_len * geom.total_kv];
+                let attn_out = &mut sc.attn_out[..seq_len * geom.total_q];
+                let proj_buf = &mut sc.proj_buf[..seq_len * h];
+                let gate_buf = &mut sc.gate_buf[..seq_len * geom.ffn_dim];
+                let up_buf = &mut sc.up_buf[..seq_len * geom.ffn_dim];
+                let act_buf = &mut sc.act_buf[..seq_len * geom.ffn_dim];
+                let scores = &mut sc.scores[..end_pos];
+                let qkv_tmp = &mut sc.qkv_tmp;
+                let fused_tmp = &mut sc.fused_tmp;
+                let norm_tmp = &mut sc.norm_tmp;
+                let final_norm = &mut sc.final_norm;
+
+                #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
+                let attn_scale = 1.0_f32 / (geom.head_dim as f32).sqrt();
+                let layer_kv_stride = 2 * n_ctx * geom.total_kv;
+
+                for global_l in sub_range.start..sub_range.end {
+                    let local_l = global_l - hosted_start;
+                    let w_attn_norm = load_1d_f32(
+                        weights.as_ref(),
+                        &format!("blk.{global_l}.attn_norm.weight"),
+                        h,
+                    )?;
+                    apply_norm_rows(
+                        norm_buf,
+                        &hidden,
+                        &w_attn_norm,
+                        h,
+                        seq_len,
+                        geom.rms_eps,
+                        geom.is_gemma,
+                    )?;
+
+                    prequant.begin_batch(seq_len, h);
+                    let qkv_fused = format!("blk.{global_l}.attn_qkv.weight");
+                    if weights.contains_tensor(&qkv_fused) {
+                        let w_qkv = weights.tensor(&qkv_fused)?;
+                        let qkv_len = seq_len * (geom.total_q + 2 * geom.total_kv);
+                        qkv_tmp.resize(qkv_len, 0.0_f32);
+                        let qkv = &mut qkv_tmp[..qkv_len];
+                        matmul_prequant_q8_parallel(qkv, &w_qkv, norm_buf, prequant, seq_len)?;
+                        let row_w = geom.total_q + 2 * geom.total_kv;
+                        for t in 0..seq_len {
+                            let row = &qkv[t * row_w..(t + 1) * row_w];
+                            q_buf[t * geom.total_q..(t + 1) * geom.total_q]
+                                .copy_from_slice(&row[..geom.total_q]);
+                            k_buf[t * geom.total_kv..(t + 1) * geom.total_kv]
+                                .copy_from_slice(&row[geom.total_q..geom.total_q + geom.total_kv]);
+                            v_buf[t * geom.total_kv..(t + 1) * geom.total_kv]
+                                .copy_from_slice(&row[geom.total_q + geom.total_kv..]);
+                        }
+                    } else {
+                        let wq = weights.tensor(&format!("blk.{global_l}.attn_q.weight"))?;
+                        let wk = weights.tensor(&format!("blk.{global_l}.attn_k.weight"))?;
+                        let wv = weights.tensor(&format!("blk.{global_l}.attn_v.weight"))?;
+                        matmul_prequant_q8_parallel(q_buf, &wq, norm_buf, prequant, seq_len)?;
+                        matmul_prequant_q8_parallel(k_buf, &wk, norm_buf, prequant, seq_len)?;
+                        matmul_prequant_q8_parallel(v_buf, &wv, norm_buf, prequant, seq_len)?;
+                        add_bias_if_present(
+                            q_buf,
+                            weights.as_ref(),
+                            &format!("blk.{global_l}.attn_q.bias"),
+                            geom.total_q,
+                            seq_len,
+                        )?;
+                        add_bias_if_present(
+                            k_buf,
+                            weights.as_ref(),
+                            &format!("blk.{global_l}.attn_k.bias"),
+                            geom.total_kv,
+                            seq_len,
+                        )?;
+                        add_bias_if_present(
+                            v_buf,
+                            weights.as_ref(),
+                            &format!("blk.{global_l}.attn_v.bias"),
+                            geom.total_kv,
+                            seq_len,
+                        )?;
+                    }
+
+                    let qn_name = format!("blk.{global_l}.attn_q_norm.weight");
+                    let kn_name = format!("blk.{global_l}.attn_k_norm.weight");
+                    if weights.contains_tensor(&qn_name) {
+                        let w_qn = load_1d_f32(weights.as_ref(), &qn_name, geom.head_dim)?;
+                        norm_tmp.resize(geom.head_dim, 0.0_f32);
+                        let tmp = &mut norm_tmp[..geom.head_dim];
+                        for chunk in q_buf.chunks_exact_mut(geom.head_dim) {
+                            tmp.copy_from_slice(chunk);
+                            apply_norm_rows(
+                                chunk,
+                                tmp,
+                                &w_qn,
+                                geom.head_dim,
+                                1,
+                                geom.rms_eps,
+                                geom.is_gemma,
+                            )?;
+                        }
+                    }
+                    if weights.contains_tensor(&kn_name) {
+                        let w_kn = load_1d_f32(weights.as_ref(), &kn_name, geom.head_dim)?;
+                        norm_tmp.resize(geom.head_dim, 0.0_f32);
+                        let tmp = &mut norm_tmp[..geom.head_dim];
+                        for chunk in k_buf.chunks_exact_mut(geom.head_dim) {
+                            tmp.copy_from_slice(chunk);
+                            apply_norm_rows(
+                                chunk,
+                                tmp,
+                                &w_kn,
+                                geom.head_dim,
+                                1,
+                                geom.rms_eps,
+                                geom.is_gemma,
+                            )?;
+                        }
+                    }
+
+                    for t in 0..seq_len {
+                        let pos = seq_pos + t;
+                        if pos > 0 {
+                            compute_rope_cos_sin(
+                                pos,
+                                geom.rope_theta,
+                                1.0,
+                                Some(&inv_freq),
+                                rope_cos,
+                                rope_sin,
+                            )?;
+                            apply_rope_with_cos_sin(
+                                &mut q_buf[t * geom.total_q..(t + 1) * geom.total_q],
+                                geom.n_heads_q,
+                                geom.head_dim,
+                                geom.head_dim,
+                                rope_type,
+                                rope_cos,
+                                rope_sin,
+                            )?;
+                            apply_rope_with_cos_sin(
+                                &mut k_buf[t * geom.total_kv..(t + 1) * geom.total_kv],
+                                geom.n_heads_kv,
+                                geom.head_dim,
+                                geom.head_dim,
+                                rope_type,
+                                rope_cos,
+                                rope_sin,
+                            )?;
+                        }
+                    }
+
+                    let l_base = local_l * layer_kv_stride;
+                    let k_off = l_base;
+                    let v_off = l_base + n_ctx * geom.total_kv;
+                    for t in 0..seq_len {
+                        let p = seq_pos + t;
+                        kv_all[k_off + p * geom.total_kv..k_off + (p + 1) * geom.total_kv]
+                            .copy_from_slice(&k_buf[t * geom.total_kv..(t + 1) * geom.total_kv]);
+                        kv_all[v_off + p * geom.total_kv..v_off + (p + 1) * geom.total_kv]
+                            .copy_from_slice(&v_buf[t * geom.total_kv..(t + 1) * geom.total_kv]);
+                    }
+
+                    let k_valid = &kv_all[k_off..k_off + end_pos * geom.total_kv];
+                    let v_valid = &kv_all[v_off..v_off + end_pos * geom.total_kv];
+                    let mask_cfg = AttentionMaskConfig::causal(seq_pos, attn_scale);
+                    gqa_causal_attention_prefill_f32(
+                        attn_out,
                         q_buf,
-                        self.weights.as_ref(),
-                        &format!("blk.{global_l}.attn_q.bias"),
-                        geom.total_q,
+                        k_valid,
+                        v_valid,
                         seq_len,
+                        geom.n_heads_q,
+                        geom.n_heads_kv,
+                        geom.head_dim,
+                        end_pos,
+                        mask_cfg,
+                        scores,
                     )?;
+
+                    let wo = weights.tensor(&format!("blk.{global_l}.attn_output.weight"))?;
+                    prequant.begin_batch(seq_len, geom.total_q);
+                    matmul_prequant_q8_parallel(proj_buf, &wo, attn_out, prequant, seq_len)?;
                     add_bias_if_present(
-                        k_buf,
-                        self.weights.as_ref(),
-                        &format!("blk.{global_l}.attn_k.bias"),
-                        geom.total_kv,
-                        seq_len,
-                    )?;
-                    add_bias_if_present(
-                        v_buf,
-                        self.weights.as_ref(),
-                        &format!("blk.{global_l}.attn_v.bias"),
-                        geom.total_kv,
-                        seq_len,
-                    )?;
-                }
-
-                // Optional per-head QK norm (Qwen3 / Gemma3)
-                let qn_name = format!("blk.{global_l}.attn_q_norm.weight");
-                let kn_name = format!("blk.{global_l}.attn_k_norm.weight");
-                if self.weights.contains_tensor(&qn_name) {
-                    let w_qn = load_1d_f32(self.weights.as_ref(), &qn_name, geom.head_dim)?;
-                    norm_tmp.resize(geom.head_dim, 0.0_f32);
-                    let tmp = &mut norm_tmp[..geom.head_dim];
-                    for chunk in q_buf.chunks_exact_mut(geom.head_dim) {
-                        tmp.copy_from_slice(chunk);
-                        apply_norm_rows(
-                            chunk,
-                            tmp,
-                            &w_qn,
-                            geom.head_dim,
-                            1,
-                            geom.rms_eps,
-                            geom.is_gemma,
-                        )?;
-                    }
-                }
-                if self.weights.contains_tensor(&kn_name) {
-                    let w_kn = load_1d_f32(self.weights.as_ref(), &kn_name, geom.head_dim)?;
-                    norm_tmp.resize(geom.head_dim, 0.0_f32);
-                    let tmp = &mut norm_tmp[..geom.head_dim];
-                    for chunk in k_buf.chunks_exact_mut(geom.head_dim) {
-                        tmp.copy_from_slice(chunk);
-                        apply_norm_rows(
-                            chunk,
-                            tmp,
-                            &w_kn,
-                            geom.head_dim,
-                            1,
-                            geom.rms_eps,
-                            geom.is_gemma,
-                        )?;
-                    }
-                }
-
-                // Apply RoPE using global sequence positions `seq_pos + t`.
-                for t in 0..seq_len {
-                    let pos = seq_pos + t;
-                    if pos > 0 {
-                        compute_rope_cos_sin(
-                            pos,
-                            geom.rope_theta,
-                            1.0,
-                            Some(&inv_freq),
-                            rope_cos,
-                            rope_sin,
-                        )?;
-                        apply_rope_with_cos_sin(
-                            &mut q_buf[t * geom.total_q..(t + 1) * geom.total_q],
-                            geom.n_heads_q,
-                            geom.head_dim,
-                            geom.head_dim,
-                            rope_type,
-                            rope_cos,
-                            rope_sin,
-                        )?;
-                        apply_rope_with_cos_sin(
-                            &mut k_buf[t * geom.total_kv..(t + 1) * geom.total_kv],
-                            geom.n_heads_kv,
-                            geom.head_dim,
-                            geom.head_dim,
-                            rope_type,
-                            rope_cos,
-                            rope_sin,
-                        )?;
-                    }
-                }
-
-                // Write K/V into stage-local KV cache slice `[local_l][K|V][pos][total_kv]`.
-                let l_base = local_l * layer_kv_stride;
-                let k_off = l_base;
-                let v_off = l_base + self.n_ctx * geom.total_kv;
-                for t in 0..seq_len {
-                    let p = seq_pos + t;
-                    kv_all[k_off + p * geom.total_kv..k_off + (p + 1) * geom.total_kv]
-                        .copy_from_slice(&k_buf[t * geom.total_kv..(t + 1) * geom.total_kv]);
-                    kv_all[v_off + p * geom.total_kv..v_off + (p + 1) * geom.total_kv]
-                        .copy_from_slice(&v_buf[t * geom.total_kv..(t + 1) * geom.total_kv]);
-                }
-
-                let k_valid = &kv_all[k_off..k_off + end_pos * geom.total_kv];
-                let v_valid = &kv_all[v_off..v_off + end_pos * geom.total_kv];
-                let mask_cfg = AttentionMaskConfig::causal(seq_pos, attn_scale);
-                gqa_causal_attention_prefill_f32(
-                    attn_out,
-                    q_buf,
-                    k_valid,
-                    v_valid,
-                    seq_len,
-                    geom.n_heads_q,
-                    geom.n_heads_kv,
-                    geom.head_dim,
-                    end_pos,
-                    mask_cfg,
-                    scores,
-                )?;
-
-                let wo = self
-                    .weights
-                    .tensor(&format!("blk.{global_l}.attn_output.weight"))?;
-                prequant.begin_batch(seq_len, geom.total_q);
-                matmul_prequant_q8_parallel(proj_buf, &wo, attn_out, prequant, seq_len)?;
-                add_bias_if_present(
-                    proj_buf,
-                    self.weights.as_ref(),
-                    &format!("blk.{global_l}.attn_output.bias"),
-                    h,
-                    seq_len,
-                )?;
-                let post_attn = format!("blk.{global_l}.post_attention_norm.weight");
-                if self.weights.contains_tensor(&post_attn) {
-                    let w_pa = load_1d_f32(self.weights.as_ref(), &post_attn, h)?;
-                    norm_tmp.resize(proj_buf.len(), 0.0_f32);
-                    let tmp = &mut norm_tmp[..proj_buf.len()];
-                    tmp.copy_from_slice(proj_buf);
-                    apply_norm_rows(
                         proj_buf,
-                        tmp,
-                        &w_pa,
+                        weights.as_ref(),
+                        &format!("blk.{global_l}.attn_output.bias"),
+                        h,
+                        seq_len,
+                    )?;
+                    let post_attn = format!("blk.{global_l}.post_attention_norm.weight");
+                    if weights.contains_tensor(&post_attn) {
+                        let w_pa = load_1d_f32(weights.as_ref(), &post_attn, h)?;
+                        norm_tmp.resize(proj_buf.len(), 0.0_f32);
+                        let tmp = &mut norm_tmp[..proj_buf.len()];
+                        tmp.copy_from_slice(proj_buf);
+                        apply_norm_rows(
+                            proj_buf,
+                            tmp,
+                            &w_pa,
+                            h,
+                            seq_len,
+                            geom.rms_eps,
+                            geom.is_gemma,
+                        )?;
+                    }
+                    for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
+                        *dst += p;
+                    }
+
+                    let w_ffn_norm = load_1d_f32(
+                        weights.as_ref(),
+                        &format!("blk.{global_l}.ffn_norm.weight"),
+                        h,
+                    )?;
+                    apply_norm_rows(
+                        norm_buf,
+                        &hidden,
+                        &w_ffn_norm,
                         h,
                         seq_len,
                         geom.rms_eps,
                         geom.is_gemma,
                     )?;
-                }
-                for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
-                    *dst += p;
+
+                    prequant.begin_batch(seq_len, h);
+                    let gate_name = format!("blk.{global_l}.ffn_gate.weight");
+                    let up_name = format!("blk.{global_l}.ffn_up.weight");
+                    if weights.contains_tensor(&gate_name) {
+                        let wg = weights.tensor(&gate_name)?;
+                        let wu = weights.tensor(&up_name)?;
+                        matmul_prequant_q8_parallel(gate_buf, &wg, norm_buf, prequant, seq_len)?;
+                        matmul_prequant_q8_parallel(up_buf, &wu, norm_buf, prequant, seq_len)?;
+                    } else {
+                        let wu = weights.tensor(&up_name)?;
+                        let fused_len = seq_len * geom.ffn_dim * 2;
+                        fused_tmp.resize(fused_len, 0.0_f32);
+                        let fused = &mut fused_tmp[..fused_len];
+                        matmul_prequant_q8_parallel(fused, &wu, norm_buf, prequant, seq_len)?;
+                        for t in 0..seq_len {
+                            let row = &fused[t * geom.ffn_dim * 2..(t + 1) * geom.ffn_dim * 2];
+                            gate_buf[t * geom.ffn_dim..(t + 1) * geom.ffn_dim]
+                                .copy_from_slice(&row[..geom.ffn_dim]);
+                            up_buf[t * geom.ffn_dim..(t + 1) * geom.ffn_dim]
+                                .copy_from_slice(&row[geom.ffn_dim..]);
+                        }
+                    }
+                    if geom.is_gemma {
+                        gelu_f32(act_buf, gate_buf)?;
+                        for (a, &u) in act_buf.iter_mut().zip(up_buf.iter()) {
+                            *a *= u;
+                        }
+                    } else {
+                        swiglu_f32(act_buf, gate_buf, up_buf)?;
+                    }
+                    let wd = weights.tensor(&format!("blk.{global_l}.ffn_down.weight"))?;
+                    prequant.begin_batch(seq_len, geom.ffn_dim);
+                    matmul_prequant_q8_parallel(proj_buf, &wd, act_buf, prequant, seq_len)?;
+                    let post_ffw = format!("blk.{global_l}.post_ffw_norm.weight");
+                    if weights.contains_tensor(&post_ffw) {
+                        let w_pf = load_1d_f32(weights.as_ref(), &post_ffw, h)?;
+                        norm_tmp.resize(proj_buf.len(), 0.0_f32);
+                        let tmp = &mut norm_tmp[..proj_buf.len()];
+                        tmp.copy_from_slice(proj_buf);
+                        apply_norm_rows(
+                            proj_buf,
+                            tmp,
+                            &w_pf,
+                            h,
+                            seq_len,
+                            geom.rms_eps,
+                            geom.is_gemma,
+                        )?;
+                    }
+                    for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
+                        *dst += p;
+                    }
                 }
 
-                let w_ffn_norm = load_1d_f32(
-                    self.weights.as_ref(),
-                    &format!("blk.{global_l}.ffn_norm.weight"),
-                    h,
-                )?;
+                if sub_range.end < total_layers {
+                    return Ok(StageOutput::Hidden(hidden));
+                }
+
+                let last_hidden = &hidden[(seq_len - 1) * h..seq_len * h];
+                final_norm.resize(h, 0.0_f32);
+                let fn_buf = &mut final_norm[..h];
+                let w_out_norm = load_1d_f32(weights.as_ref(), "output_norm.weight", h)?;
                 apply_norm_rows(
-                    norm_buf,
-                    &hidden,
-                    &w_ffn_norm,
+                    fn_buf,
+                    last_hidden,
+                    &w_out_norm,
                     h,
-                    seq_len,
+                    1,
                     geom.rms_eps,
                     geom.is_gemma,
                 )?;
 
-                prequant.begin_batch(seq_len, h);
-                let gate_name = format!("blk.{global_l}.ffn_gate.weight");
-                let up_name = format!("blk.{global_l}.ffn_up.weight");
-                if self.weights.contains_tensor(&gate_name) {
-                    let wg = self.weights.tensor(&gate_name)?;
-                    let wu = self.weights.tensor(&up_name)?;
-                    matmul_prequant_q8_parallel(gate_buf, &wg, norm_buf, prequant, seq_len)?;
-                    matmul_prequant_q8_parallel(up_buf, &wu, norm_buf, prequant, seq_len)?;
+                let out_tensor: TensorView<'_> = if weights.contains_tensor("output.weight") {
+                    weights.tensor("output.weight")?
                 } else {
-                    let wu = self.weights.tensor(&up_name)?;
-                    let fused_len = seq_len * geom.ffn_dim * 2;
-                    fused_tmp.resize(fused_len, 0.0_f32);
-                    let fused = &mut fused_tmp[..fused_len];
-                    matmul_prequant_q8_parallel(fused, &wu, norm_buf, prequant, seq_len)?;
-                    for t in 0..seq_len {
-                        let row = &fused[t * geom.ffn_dim * 2..(t + 1) * geom.ffn_dim * 2];
-                        gate_buf[t * geom.ffn_dim..(t + 1) * geom.ffn_dim]
-                            .copy_from_slice(&row[..geom.ffn_dim]);
-                        up_buf[t * geom.ffn_dim..(t + 1) * geom.ffn_dim]
-                            .copy_from_slice(&row[geom.ffn_dim..]);
-                    }
-                }
-                if geom.is_gemma {
-                    gelu_f32(act_buf, gate_buf)?;
-                    for (a, &u) in act_buf.iter_mut().zip(up_buf.iter()) {
-                        *a *= u;
-                    }
-                } else {
-                    swiglu_f32(act_buf, gate_buf, up_buf)?;
-                }
-                let wd = self
-                    .weights
-                    .tensor(&format!("blk.{global_l}.ffn_down.weight"))?;
-                prequant.begin_batch(seq_len, geom.ffn_dim);
-                matmul_prequant_q8_parallel(proj_buf, &wd, act_buf, prequant, seq_len)?;
-                let post_ffw = format!("blk.{global_l}.post_ffw_norm.weight");
-                if self.weights.contains_tensor(&post_ffw) {
-                    let w_pf = load_1d_f32(self.weights.as_ref(), &post_ffw, h)?;
-                    norm_tmp.resize(proj_buf.len(), 0.0_f32);
-                    let tmp = &mut norm_tmp[..proj_buf.len()];
-                    tmp.copy_from_slice(proj_buf);
-                    apply_norm_rows(
-                        proj_buf,
-                        tmp,
-                        &w_pf,
-                        h,
-                        seq_len,
-                        geom.rms_eps,
-                        geom.is_gemma,
-                    )?;
-                }
-                for (dst, &p) in hidden.iter_mut().zip(proj_buf.iter()) {
-                    *dst += p;
-                }
-            }
-
-            if self.range.end < self.total_layers {
-                return Ok(StageOutput::Hidden(hidden));
-            }
-
-            let last_hidden = &hidden[(seq_len - 1) * h..seq_len * h];
-            final_norm.resize(h, 0.0_f32);
-            let fn_buf = &mut final_norm[..h];
-            let w_out_norm = load_1d_f32(self.weights.as_ref(), "output_norm.weight", h)?;
-            apply_norm_rows(
-                fn_buf,
-                last_hidden,
-                &w_out_norm,
-                h,
-                1,
-                geom.rms_eps,
-                geom.is_gemma,
-            )?;
-
-            let out_tensor: TensorView<'_> = if self.weights.contains_tensor("output.weight") {
-                self.weights.tensor("output.weight")?
-            } else {
-                self.weights.tensor("token_embd.weight")?
+                    weights.tensor("token_embd.weight")?
+                };
+                let mut logits = vec![0.0_f32; geom.vocab_size];
+                prequant.begin_batch(1, h);
+                matmul_prequant_q8_parallel(&mut logits, &out_tensor, fn_buf, prequant, 1)?;
+                Ok(StageOutput::Logits(logits))
             };
-            let mut logits = vec![0.0_f32; geom.vocab_size];
-            prequant.begin_batch(1, h);
-            matmul_prequant_q8_parallel(&mut logits, &out_tensor, fn_buf, prequant, 1)?;
-            Ok(StageOutput::Logits(logits))
+            if let Some(p) = pool {
+                p.install(run_inner)
+            } else {
+                run_inner()
+            }
         }
     }
 }

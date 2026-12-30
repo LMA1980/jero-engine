@@ -71,7 +71,15 @@ impl StopReason {
     }
 }
 
-/// Autoregressive stopping controls applied natively inside [`SinglePromptEngine`] (`#155`).
+const fn default_repeat_penalty_millis() -> u32 {
+    1000
+}
+
+const fn default_repeat_last_n() -> usize {
+    64
+}
+
+/// Autoregressive stopping and repetition controls applied natively inside [`SinglePromptEngine`] (`#155`).
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub struct GenerationConfig {
     /// Vocabulary token IDs (EOS, EOT, `<|eot_id|>`, `<|im_end|>`, `<|end|>`,
@@ -81,15 +89,23 @@ pub struct GenerationConfig {
     /// When `true`, ignore `stop_token_ids` and continue until `max_tokens` (`--ignore-eos`).
     #[serde(default)]
     pub ignore_eos: bool,
+    /// Deterministic greedy repetition penalty encoded as milli-units (`1000` == `1.0`, disabled).
+    #[serde(default = "default_repeat_penalty_millis")]
+    pub repeat_penalty_millis: u32,
+    /// Sliding window length of recent prompt + generated tokens considered for repetition penalty.
+    #[serde(default = "default_repeat_last_n")]
+    pub repeat_last_n: usize,
 }
 
 impl GenerationConfig {
-    /// Creates a [`GenerationConfig`] with no stop tokens and `ignore_eos = false`.
+    /// Creates a [`GenerationConfig`] with no stop tokens, `ignore_eos = false`, and no repeat penalty.
     #[must_use]
     pub const fn new() -> Self {
         Self {
             stop_token_ids: Vec::new(),
             ignore_eos: false,
+            repeat_penalty_millis: 1000,
+            repeat_last_n: 64,
         }
     }
 
@@ -99,7 +115,54 @@ impl GenerationConfig {
         Self {
             stop_token_ids: crate::chat_template::discover_stop_token_ids(tokenizer),
             ignore_eos: false,
+            repeat_penalty_millis: 1000,
+            repeat_last_n: 64,
         }
+    }
+
+    /// Sets deterministic greedy repetition penalty (`1.0` disables; clamped to `1.0..=4.0`) and window.
+    #[must_use]
+    pub fn with_repeat_penalty(mut self, penalty: f32, last_n: usize) -> Self {
+        let clamped = if penalty.is_finite() {
+            penalty.clamp(1.0, 4.0)
+        } else {
+            1.0
+        };
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped is guaranteed finite within 1.0..=4.0"
+        )]
+        {
+            self.repeat_penalty_millis = (clamped * 1000.0).round() as u32;
+        }
+        self.repeat_last_n = last_n;
+        self
+    }
+
+    /// Sets deterministic greedy repetition penalty directly in milli-units (`1000` == `1.0`).
+    #[must_use]
+    pub const fn with_repeat_penalty_millis(mut self, penalty_millis: u32, last_n: usize) -> Self {
+        let clamped = if penalty_millis < 1000 {
+            1000
+        } else if penalty_millis > 4000 {
+            4000
+        } else {
+            penalty_millis
+        };
+        self.repeat_penalty_millis = clamped;
+        self.repeat_last_n = last_n;
+        self
+    }
+
+    /// Returns the configured repetition penalty as `f32` (`1.0` when disabled).
+    #[must_use]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "milli-unit integer in 1000..=4000 converts cleanly to f32"
+    )]
+    pub fn repeat_penalty_f32(&self) -> f32 {
+        self.repeat_penalty_millis.clamp(1000, 4000) as f32 / 1000.0
     }
 
     /// Sets deduplicated `stop_token_ids` on this configuration.
@@ -805,13 +868,15 @@ impl SinglePromptEngine {
 
         // Sample first token produced by prefill logits (TTFT ends here)
         let sample_len = vocab_size.min(ctx.logits().len());
-        let mut current_token =
-            sample_greedy_argmax(&ctx.logits()[..sample_len]).ok_or_else(|| {
-                K3Error::CapabilityMismatch {
-                    architecture: recipe.architecture_id().to_owned(),
-                    reason: "empty logits buffer after prefill step (or all-NaN)".to_owned(),
-                }
-            })?;
+        let mut current_token = sample_greedy_with_config(
+            &mut ctx.logits_mut()[..sample_len],
+            &self.generation_config,
+            prompt_tokens,
+        )
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: recipe.architecture_id().to_owned(),
+            reason: "empty logits buffer after prefill step (or all-NaN)".to_owned(),
+        })?;
         let prefill_elapsed = prefill_start.elapsed();
         let prefill_nanos = u64::try_from(prefill_elapsed.as_nanos()).unwrap_or(u64::MAX);
         let ttft_ms = prefill_elapsed.as_secs_f64() * 1000.0;
@@ -872,6 +937,7 @@ impl SinglePromptEngine {
         if generated_tokens.len() < max_tokens && ctx.position() < n_ctx {
             let mut step_state = DecodeLoopState {
                 ctx: &mut ctx,
+                prompt_tokens,
                 generated_tokens: &mut generated_tokens,
                 current_token: &mut current_token,
                 decode_steps: &mut decode_steps,
@@ -1138,6 +1204,7 @@ impl SinglePromptEngine {
 
 struct DecodeLoopState<'a, 'b> {
     ctx: &'a mut ExecutionContext<'b>,
+    prompt_tokens: &'a [u32],
     generated_tokens: &'a mut Vec<u32>,
     current_token: &'a mut u32,
     decode_steps: &'a mut usize,
@@ -1149,23 +1216,46 @@ struct DecodeLoopState<'a, 'b> {
     n_ctx: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_single_decode_step(
     ctx: &mut ExecutionContext<'_>,
     recipe: &dyn ArchRecipe,
     weights: &dyn ModelWeights,
     vocab_size: usize,
     token_in: u32,
+    generation_config: &GenerationConfig,
+    recent_prompt: &[u32],
+    recent_generated: &[u32],
 ) -> Result<(u32, u64), K3Error> {
     ctx.reset_scratch();
     ctx.prepare_decode(token_in)?;
     let cpu_mask = crate::affinity::current_execution_cpu_mask();
     recipe.decode_step(ctx, weights)?;
     let step_sample_len = vocab_size.min(ctx.logits().len());
-    let next_token = sample_greedy_argmax(&ctx.logits()[..step_sample_len]).ok_or_else(|| {
-        K3Error::CapabilityMismatch {
-            architecture: recipe.architecture_id().to_owned(),
-            reason: "empty logits buffer after decode step (or all-NaN)".to_owned(),
+    let next_token = if generation_config.repeat_penalty_millis <= 1000
+        || generation_config.repeat_last_n == 0
+    {
+        sample_greedy_argmax(&ctx.logits()[..step_sample_len])
+    } else {
+        let win = generation_config.repeat_last_n;
+        let gen_take = recent_generated.len().min(win);
+        let prompt_take = recent_prompt.len().min(win.saturating_sub(gen_take));
+        let mut recent = Vec::with_capacity(prompt_take + gen_take);
+        if prompt_take > 0 {
+            recent.extend_from_slice(&recent_prompt[recent_prompt.len() - prompt_take..]);
         }
+        if gen_take > 0 {
+            recent.extend_from_slice(&recent_generated[recent_generated.len() - gen_take..]);
+        }
+        sample_greedy_with_config(
+            &mut ctx.logits_mut()[..step_sample_len],
+            generation_config,
+            &recent,
+        )
+    }
+    .ok_or_else(|| K3Error::CapabilityMismatch {
+        architecture: recipe.architecture_id().to_owned(),
+        reason: "empty logits buffer after decode step (or all-NaN)".to_owned(),
     })?;
     Ok((next_token, cpu_mask))
 }
@@ -1184,11 +1274,19 @@ where
         let token_in = *state.current_token;
         let ctx_ref = &mut *state.ctx;
         let vocab_size = state.vocab_size;
+        let gen_cfg = state.generation_config;
+        let prompt_ref = state.prompt_tokens;
+        let gen_ref = state.generated_tokens.as_slice();
         let (next_token, cpu_mask) = if let Some(active_session) = session.as_deref_mut() {
-            active_session
-                .run(|| run_single_decode_step(ctx_ref, recipe, weights, vocab_size, token_in))?
+            active_session.run(|| {
+                run_single_decode_step(
+                    ctx_ref, recipe, weights, vocab_size, token_in, gen_cfg, prompt_ref, gen_ref,
+                )
+            })?
         } else {
-            run_single_decode_step(ctx_ref, recipe, weights, vocab_size, token_in)?
+            run_single_decode_step(
+                ctx_ref, recipe, weights, vocab_size, token_in, gen_cfg, prompt_ref, gen_ref,
+            )?
         };
 
         *state.last_decode_cpu_mask |= cpu_mask;
@@ -1894,9 +1992,73 @@ pub fn sample_greedy_argmax(logits: &[f32]) -> Option<u32> {
     }
 }
 
+/// Deterministic greedy (temperature `0.0`) argmax token sampler with optional repetition penalty.
+///
+/// When `config.repeat_penalty_millis <= 1000`, `config.repeat_last_n == 0`, or `recent_tokens` is
+/// empty, executes [`sample_greedy_argmax`] directly with zero overhead and exact bit parity.
+/// Stop tokens listed in `config.stop_token_ids` are never penalized.
+#[must_use]
+pub fn sample_greedy_with_config(
+    logits: &mut [f32],
+    config: &GenerationConfig,
+    recent_tokens: &[u32],
+) -> Option<u32> {
+    if config.repeat_penalty_millis <= 1000 || config.repeat_last_n == 0 || recent_tokens.is_empty()
+    {
+        return sample_greedy_argmax(logits);
+    }
+    let penalty = config.repeat_penalty_f32();
+    let window = &recent_tokens[recent_tokens.len().saturating_sub(config.repeat_last_n)..];
+    let mut seen: Vec<u32> = Vec::with_capacity(window.len());
+    for &tok in window {
+        if config.stop_token_ids.contains(&tok) || seen.contains(&tok) {
+            continue;
+        }
+        seen.push(tok);
+        if let Ok(idx) = usize::try_from(tok)
+            && let Some(score) = logits.get_mut(idx)
+            && score.is_finite()
+        {
+            if *score > 0.0 {
+                *score /= penalty;
+            } else {
+                *score *= penalty;
+            }
+        }
+    }
+    sample_greedy_argmax(logits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_sample_greedy_with_config_penalty_preserves_eos_and_default_parity() {
+        let default_cfg = GenerationConfig::new();
+        let mut logits_a = vec![1.0_f32, 3.5, 2.8, 0.2];
+        let mut logits_b = logits_a.clone();
+        assert_eq!(
+            sample_greedy_with_config(&mut logits_a, &default_cfg, &[1]),
+            sample_greedy_argmax(&logits_b)
+        );
+        assert_eq!(logits_a, logits_b);
+
+        let pen_cfg = GenerationConfig::new()
+            .with_stop_token_ids([3_u32])
+            .with_repeat_penalty(1.5, 8);
+        assert_eq!(
+            sample_greedy_with_config(&mut logits_b, &pen_cfg, &[1]),
+            Some(2)
+        );
+        // Stop token 3 must never be penalized.
+        let mut eos_logits = vec![1.0_f32, 2.0, 2.5, 3.0];
+        assert_eq!(
+            sample_greedy_with_config(&mut eos_logits, &pen_cfg, &[3]),
+            Some(3)
+        );
+        assert!((eos_logits[3] - 3.0).abs() < f32::EPSILON);
+    }
     #[cfg(feature = "jero-arch-synthetic")]
     use jero_core::{GgufFile, QuantType, test_helpers::create_synthetic_gguf_v3};
 

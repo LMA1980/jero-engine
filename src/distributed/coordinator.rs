@@ -29,7 +29,7 @@ use crate::distributed::tls::{
 };
 use crate::engine::{StopReason, sample_greedy_argmax};
 use crate::standalone::{
-    StandaloneTokenizer, load_standalone_tokenizer, serve_openai_with_callback,
+    OpenAiCallbackError, StandaloneTokenizer, load_standalone_tokenizer, serve_openai_with_params,
 };
 use crate::weights::LockedModelWeights;
 
@@ -103,6 +103,8 @@ pub struct DistributedConfig {
     pub raw_prompt: bool,
     /// Suppress early EOS stopping when `true`.
     pub ignore_eos: bool,
+    /// Deterministic greedy repetition penalty in milli-units (`1000` = disabled).
+    pub repeat_penalty_millis: u32,
     /// Emit JSON summary instead of plain text.
     pub json: bool,
     /// Optional cap on HTTP requests when serving `--serve-openai`.
@@ -117,12 +119,13 @@ pub struct DistributedConfig {
     pub cluster_label: String,
 }
 
-/// Connected peer RPC client with verified handshake metadata.
+/// Connected peer RPC client with verified handshake metadata and active stage range.
 #[derive(Debug)]
 struct PeerClient {
     addr: String,
     stream: RpcTransport,
     hello: NodeHelloResponse,
+    active_range: LayerRange,
 }
 
 impl std::fmt::Debug for RpcTransport {
@@ -232,10 +235,15 @@ impl PeerClient {
             });
         }
 
+        let active_range = LayerRange {
+            start: usize::try_from(hello.layer_start).unwrap_or(0),
+            end: usize::try_from(hello.layer_end).unwrap_or(1).max(1),
+        };
         Ok(Self {
             addr: addr.to_owned(),
             stream,
             hello,
+            active_range,
         })
     }
 
@@ -243,8 +251,8 @@ impl PeerClient {
         let req = SessionOpenRequest {
             session_id,
             n_ctx: u32::try_from(n_ctx).unwrap_or(u32::MAX),
-            layer_start: self.hello.layer_start,
-            layer_end: self.hello.layer_end,
+            layer_start: u32::try_from(self.active_range.start).unwrap_or(u32::MAX),
+            layer_end: u32::try_from(self.active_range.end).unwrap_or(u32::MAX),
         };
         write_rpc_frame(&mut self.stream, &RpcEnvelope::SessionOpenReq(req))
             .await
@@ -287,8 +295,8 @@ impl PeerClient {
             seq_pos: u32::try_from(seq_pos).unwrap_or(u32::MAX),
             seq_len: u32::try_from(seq_len).unwrap_or(u32::MAX),
             is_prefill,
-            layer_start: self.hello.layer_start,
-            layer_end: self.hello.layer_end,
+            layer_start: u32::try_from(self.active_range.start).unwrap_or(u32::MAX),
+            layer_end: u32::try_from(self.active_range.end).unwrap_or(u32::MAX),
             tokens: tokens.to_vec(),
             hidden_le_bytes: req_bytes,
         };
@@ -349,6 +357,12 @@ impl PeerClient {
         n_ctx: usize,
         ignore_eos: bool,
     ) -> Result<(Vec<u32>, StopReason, u64, u64), K3Error> {
+        if prompt_tokens.len() >= n_ctx {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: prompt_tokens.len(),
+                max_context_tokens: n_ctx,
+            });
+        }
         let req = RemoteGenerateRequest {
             session_id,
             prompt_tokens: prompt_tokens.to_vec(),
@@ -429,6 +443,9 @@ pub struct DistributedCoordinator {
     n_ctx: usize,
     ignore_eos: bool,
     next_session_id: u64,
+    expected_arch: String,
+    tls: Option<TlsClientSettings>,
+    insecure_loopback: bool,
 }
 
 impl DistributedCoordinator {
@@ -437,6 +454,7 @@ impl DistributedCoordinator {
     ///
     /// # Errors
     /// Returns [`K3Error`] on missing peers, TLS errors, handshake mismatches, or non-contiguous layers.
+    #[allow(clippy::too_many_lines)]
     pub async fn connect(
         config: &DistributedConfig,
         weights: Arc<LockedModelWeights>,
@@ -500,21 +518,49 @@ impl DistributedCoordinator {
 
             let mut all_ranges = Vec::with_capacity(1 + peers.len());
             all_ranges.push(local_range);
-            for p in &peers {
-                let peer_hidden = usize::try_from(p.hello.hidden_dim).unwrap_or(0);
+            let explicit_split = config.layer_split.is_some() || config.local_layers.is_some();
+            if explicit_split && peers.len() == 1 {
+                let p_start = usize::try_from(peers[0].hello.layer_start).unwrap_or(usize::MAX);
+                let p_end = usize::try_from(peers[0].hello.layer_end).unwrap_or(0);
+                let peer_hidden = usize::try_from(peers[0].hello.hidden_dim).unwrap_or(0);
                 if peer_hidden != local_hidden {
                     return Err(K3Error::CapabilityMismatch {
                         architecture: "distributed".to_owned(),
                         reason: format!(
                             "hidden_dim mismatch with '{}': peer={peer_hidden}, local={local_hidden}",
-                            p.addr
+                            peers[0].addr
                         ),
                     });
                 }
-                all_ranges.push(LayerRange::new(
-                    usize::try_from(p.hello.layer_start).unwrap_or(usize::MAX),
-                    usize::try_from(p.hello.layer_end).unwrap_or(0),
-                )?);
+                let effective = if p_start <= local_range.end
+                    && p_end == total_layers
+                    && local_range.end < total_layers
+                {
+                    LayerRange::new(local_range.end, total_layers)?
+                } else {
+                    LayerRange::new(p_start, p_end)?
+                };
+                peers[0].active_range = effective;
+                all_ranges.push(effective);
+            } else {
+                for p in &mut peers {
+                    let peer_hidden = usize::try_from(p.hello.hidden_dim).unwrap_or(0);
+                    if peer_hidden != local_hidden {
+                        return Err(K3Error::CapabilityMismatch {
+                            architecture: "distributed".to_owned(),
+                            reason: format!(
+                                "hidden_dim mismatch with '{}': peer={peer_hidden}, local={local_hidden}",
+                                p.addr
+                            ),
+                        });
+                    }
+                    let r = LayerRange::new(
+                        usize::try_from(p.hello.layer_start).unwrap_or(usize::MAX),
+                        usize::try_from(p.hello.layer_end).unwrap_or(0),
+                    )?;
+                    p.active_range = r;
+                    all_ranges.push(r);
+                }
             }
             validate_contiguous_stages(&all_ranges, total_layers)?;
             Some(PipelineStageExecutor::try_new(
@@ -533,7 +579,25 @@ impl DistributedCoordinator {
             n_ctx: config.n_ctx,
             ignore_eos: config.ignore_eos,
             next_session_id: 1,
+            expected_arch,
+            tls: config.tls.clone(),
+            insecure_loopback: config.insecure_loopback,
         })
+    }
+
+    async fn reconnect_peer(&mut self, idx: usize) -> Result<(), K3Error> {
+        let addr = self.peers[idx].addr.clone();
+        let active_range = self.peers[idx].active_range;
+        let mut fresh = PeerClient::connect(
+            &addr,
+            self.tls.as_ref(),
+            self.insecure_loopback,
+            &self.expected_arch,
+        )
+        .await?;
+        fresh.active_range = active_range;
+        self.peers[idx] = fresh;
+        Ok(())
     }
 
     async fn forward_pipeline_step(
@@ -543,6 +607,7 @@ impl DistributedCoordinator {
         seq_len: usize,
         is_prefill: bool,
         tokens: &[u32],
+        pool: Option<&WorkerPool>,
     ) -> Result<(Vec<f32>, u64, f64), K3Error> {
         let local = self
             .local_stage
@@ -551,7 +616,8 @@ impl DistributedCoordinator {
                 architecture: "distributed".to_owned(),
                 reason: "missing local stage executor in pipeline mode".to_owned(),
             })?;
-        let mut stage_out = local.execute_stage(pos, seq_len, is_prefill, tokens, &[])?;
+        let mut stage_out =
+            local.execute_stage_with_pool(pos, seq_len, is_prefill, tokens, &[], None, pool)?;
         let mut step_bytes = 0_u64;
         let mut step_rtt_ms = 0.0_f64;
         for peer in &mut self.peers {
@@ -584,15 +650,36 @@ impl DistributedCoordinator {
     ///
     /// # Errors
     /// Returns [`K3Error`] on RPC failure, context overflow, or invalid stage outputs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates remote-full vs pipeline session open, prefill, decode, and RPC metrics"
-    )]
     pub async fn generate_tokens(
         &mut self,
         prompt_tokens: &[u32],
         max_tokens: usize,
     ) -> Result<DistributedGenerationResult, K3Error> {
+        self.generate_tokens_with_pool(prompt_tokens, max_tokens, None)
+            .await
+    }
+
+    /// Generates `max_tokens` deterministically across the distributed node topology, running
+    /// the local shard stage inside `pool` and retrying once after reconnecting stale RPC streams.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] on RPC failure, context overflow, or invalid stage outputs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates remote-full vs pipeline session open, prefill, decode, reconnect, and RPC metrics"
+    )]
+    pub async fn generate_tokens_with_pool(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        pool: Option<&WorkerPool>,
+    ) -> Result<DistributedGenerationResult, K3Error> {
+        if prompt_tokens.len() >= self.n_ctx {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: prompt_tokens.len(),
+                max_context_tokens: self.n_ctx,
+            });
+        }
         let session_id = self.next_session_id;
         self.next_session_id = self.next_session_id.saturating_add(1);
         let peer_summaries: Vec<String> = self
@@ -601,13 +688,13 @@ impl DistributedCoordinator {
             .map(|p| {
                 format!(
                     "{}[{}..{}]: {}",
-                    p.addr, p.hello.layer_start, p.hello.layer_end, p.hello.hardware_summary
+                    p.addr, p.active_range.start, p.active_range.end, p.hello.hardware_summary
                 )
             })
             .collect();
 
         if self.remote_full {
-            let (token_ids, stop_reason, prefill_us, decode_us) = self.peers[0]
+            let res = match self.peers[0]
                 .remote_generate(
                     session_id,
                     prompt_tokens,
@@ -615,7 +702,26 @@ impl DistributedCoordinator {
                     self.n_ctx,
                     self.ignore_eos,
                 )
-                .await?;
+                .await
+            {
+                Ok(ok) => ok,
+                Err(first_err) => {
+                    if matches!(first_err, K3Error::ContextLengthExceeded { .. }) {
+                        return Err(first_err);
+                    }
+                    self.reconnect_peer(0).await?;
+                    self.peers[0]
+                        .remote_generate(
+                            session_id,
+                            prompt_tokens,
+                            max_tokens,
+                            self.n_ctx,
+                            self.ignore_eos,
+                        )
+                        .await?
+                }
+            };
+            let (token_ids, stop_reason, prefill_us, decode_us) = res;
             let text = self.tokenizer.decode(&token_ids);
             #[expect(clippy::cast_precision_loss, reason = "microseconds to ms display")]
             return Ok(DistributedGenerationResult {
@@ -631,8 +737,14 @@ impl DistributedCoordinator {
             });
         }
 
-        for peer in &mut self.peers {
-            peer.open_session(session_id, self.n_ctx).await?;
+        for idx in 0..self.peers.len() {
+            if let Err(first_err) = self.peers[idx].open_session(session_id, self.n_ctx).await {
+                if matches!(first_err, K3Error::ContextLengthExceeded { .. }) {
+                    return Err(first_err);
+                }
+                self.reconnect_peer(idx).await?;
+                self.peers[idx].open_session(session_id, self.n_ctx).await?;
+            }
         }
         if let Some(local) = self.local_stage.as_mut() {
             local.reset_kv();
@@ -645,7 +757,14 @@ impl DistributedCoordinator {
 
         let prefill_start = Instant::now();
         let (mut logits, _pf_bytes, _pf_rtt) = self
-            .forward_pipeline_step(session_id, 0, prompt_tokens.len(), true, prompt_tokens)
+            .forward_pipeline_step(
+                session_id,
+                0,
+                prompt_tokens.len(),
+                true,
+                prompt_tokens,
+                pool,
+            )
             .await?;
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -670,7 +789,7 @@ impl DistributedCoordinator {
                     break;
                 }
                 let (next_logits, step_bytes, step_rtt) = self
-                    .forward_pipeline_step(session_id, pos, 1, false, &[next_tok])
+                    .forward_pipeline_step(session_id, pos, 1, false, &[next_tok], pool)
                     .await?;
                 logits = next_logits;
                 rpc_bytes_total = rpc_bytes_total.saturating_add(step_bytes);
@@ -711,11 +830,12 @@ impl DistributedCoordinator {
 ///
 /// # Errors
 /// Returns [`K3Error`] on missing mode arguments, connection/mTLS failure, or generation errors.
+#[allow(clippy::too_many_lines)]
 pub async fn run_distributed<W: Write>(
     config: &DistributedConfig,
     weights: Arc<LockedModelWeights>,
     recipe: Arc<dyn ArchRecipe>,
-    _pool: &WorkerPool,
+    pool: &WorkerPool,
     openai_listener: Option<StdTcpListener>,
     mut out: W,
 ) -> Result<(), K3Error> {
@@ -731,7 +851,7 @@ pub async fn run_distributed<W: Write>(
         let default_max = config.max_tokens;
         let hardware = config.hardware_summary.clone();
         let cluster = config.cluster_label.clone();
-        return serve_openai_with_callback(
+        return serve_openai_with_params(
             &listener,
             &model_id,
             &hardware,
@@ -744,10 +864,35 @@ pub async fn run_distributed<W: Write>(
             config.max_requests,
             default_max,
             &mut out,
-            |prompt, max_toks| {
-                let ids = tokenizer.encode(prompt, config.raw_prompt);
-                let res = rt.block_on(coord.generate_tokens(&ids, max_toks))?;
-                Ok((ids.len(), res.token_ids, res.text, res.stop_reason))
+            |params| {
+                let ids = if params.is_chat {
+                    tokenizer.encode_chat_messages(&params.messages, params.enable_thinking)
+                } else {
+                    tokenizer.encode(&params.raw_prompt, config.raw_prompt)
+                };
+                if ids.len() >= config.n_ctx {
+                    return Err(OpenAiCallbackError::bad_request(format!(
+                        "prompt token length ({}) meets or exceeds configured n_ctx ({})",
+                        ids.len(),
+                        config.n_ctx
+                    )));
+                }
+                let eff_max = params
+                    .max_tokens
+                    .min(config.n_ctx.saturating_sub(ids.len()));
+                let res = rt
+                    .block_on(coord.generate_tokens_with_pool(&ids, eff_max, Some(pool)))
+                    .map_err(OpenAiCallbackError::from)?;
+                let mut text = res.text;
+                let mut stop = res.stop_reason;
+                if crate::standalone::trim_matched_stop_sequence(&mut text, &params.stop_sequences)
+                    && matches!(stop, StopReason::MaxTokens)
+                {
+                    stop = StopReason::EosToken {
+                        token_id: res.token_ids.last().copied().unwrap_or(0),
+                    };
+                }
+                Ok((ids.len(), res.token_ids, text, stop))
             },
         );
     }
@@ -762,7 +907,7 @@ pub async fn run_distributed<W: Write>(
         })?;
     let prompt_tokens = coord.tokenizer.encode(prompt, config.raw_prompt);
     let res = coord
-        .generate_tokens(&prompt_tokens, config.max_tokens)
+        .generate_tokens_with_pool(&prompt_tokens, config.max_tokens, Some(pool))
         .await?;
     let stop_str = match res.stop_reason {
         StopReason::EosToken { token_id } => format!("eos:{token_id}"),

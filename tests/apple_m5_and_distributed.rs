@@ -489,6 +489,7 @@ fn test_standalone_cli_json_and_openai_http() {
         n_ctx: 64,
         raw_prompt: true,
         ignore_eos: true,
+        repeat_penalty_millis: 1000,
         json: true,
         max_requests: None,
         hardware_summary: "test".to_owned(),
@@ -542,6 +543,84 @@ fn test_standalone_cli_json_and_openai_http() {
     let _ = std::fs::remove_dir_all(temp_dir1);
 }
 
+#[test]
+fn test_standalone_openai_400_on_ctx_overflow_and_stop_trimming() {
+    use jero_engine::standalone::trim_matched_stop_sequence;
+    let mut txt = "Answer: ok\nTask: next".to_owned();
+    assert!(trim_matched_stop_sequence(
+        &mut txt,
+        &["\nTask:".to_owned(), "<|im_end|>".to_owned()]
+    ));
+    assert_eq!(txt, "Answer: ok");
+
+    let (temp_dir, model_path) = build_synthetic_4layer_gguf();
+    let inspector = MockMemoryInspector::new(1 << 32, 1 << 32);
+    let (weights, recipe, _) =
+        LockedModelWeights::open_with_options(&model_path, 32, &inspector, true)
+            .expect("open model");
+    let aff = resolve_affinity(Some("auto"), None, Some(1)).expect("affinity");
+    let pool = WorkerPool::with_coordination(aff, jero_core::CoordinationProfile::Rayon)
+        .expect("rayon pool");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
+    let addr = listener.local_addr().expect("addr");
+    let cfg = StandaloneConfig {
+        model_path: model_path.display().to_string(),
+        prompt: None,
+        max_tokens: 4,
+        n_ctx: 16,
+        raw_prompt: false,
+        ignore_eos: false,
+        repeat_penalty_millis: 1100,
+        json: true,
+        max_requests: Some(2),
+        hardware_summary: "test".to_owned(),
+        cluster_label: "auto".to_owned(),
+    };
+    let server_handle = std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        run_standalone(
+            &cfg,
+            &weights,
+            recipe.as_ref(),
+            &pool,
+            Some(listener),
+            &mut sink,
+        )
+        .expect("openai serve");
+    });
+
+    // Prompt exceeds n_ctx=16 -> HTTP 400 cleanly without crashing the server loop.
+    let too_long = "a".repeat(32);
+    let body1 = format!(r#"{{"prompt":"{too_long}","max_tokens":4}}"#);
+    let req1 = format!(
+        "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body1}",
+        body1.len()
+    );
+    let mut s1 = TcpStream::connect(addr).expect("connect 1");
+    s1.write_all(req1.as_bytes()).expect("write 1");
+    let mut resp1 = String::new();
+    s1.read_to_string(&mut resp1).expect("read 1");
+    assert!(resp1.contains("400 Bad Request"), "got: {resp1}");
+
+    // Second request reuses persistent KV/engine cleanly.
+    let body2 = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":3,"repeat_penalty":1.1,"chat_template_kwargs":{"enable_thinking":false}}"#;
+    let req2 = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body2}",
+        body2.len()
+    );
+    let mut s2 = TcpStream::connect(addr).expect("connect 2");
+    s2.write_all(req2.as_bytes()).expect("write 2");
+    let mut resp2 = String::new();
+    s2.read_to_string(&mut resp2).expect("read 2");
+    assert!(
+        resp2.contains("200 OK") && resp2.contains("\"chat.completion\""),
+        "got: {resp2}"
+    );
+    server_handle.join().expect("join");
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection() {
@@ -573,6 +652,7 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
             n_ctx: 64,
             raw_prompt: true,
             ignore_eos: true,
+            repeat_penalty_millis: 1000,
             json: true,
             max_requests: None,
             hardware_summary: "baseline".to_owned(),
@@ -642,6 +722,7 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
             n_ctx: 64,
             raw_prompt: true,
             ignore_eos: true,
+            repeat_penalty_millis: 1000,
             json: true,
             max_requests: None,
             tls: Some(TlsClientSettings {
@@ -727,7 +808,7 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
             key_path: certs.server_key.clone(),
         }),
         insecure_loopback: false,
-        max_connections: Some(1),
+        max_connections: Some(2),
     };
     let srv_pool = WorkerPool::new(resolve_affinity(Some("auto"), None, Some(1)).expect("aff"))
         .expect("srv pool");
@@ -749,6 +830,7 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
         n_ctx: 64,
         raw_prompt: true,
         ignore_eos: true,
+        repeat_penalty_millis: 1000,
         json: true,
         max_requests: None,
         tls: Some(TlsClientSettings {
@@ -761,9 +843,14 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
         hardware_summary: "local".to_owned(),
         cluster_label: "auto".to_owned(),
     };
-    let mut coord = DistributedCoordinator::connect(&remote_cfg, weights_arc, recipe_arc, tok)
-        .await
-        .expect("remote-full connect");
+    let mut coord = DistributedCoordinator::connect(
+        &remote_cfg,
+        Arc::clone(&weights_arc),
+        Arc::clone(&recipe_arc),
+        tok.clone(),
+    )
+    .await
+    .expect("remote-full connect");
     let remote_res = coord
         .generate_tokens(&[2, 5, 8], 5)
         .await
@@ -771,6 +858,24 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
     assert_eq!(remote_res.token_ids, expected.tokens);
     assert_eq!(remote_res.mode, "remote-full");
     drop(coord);
+
+    // 5. Same full-model 0..4 RPC server must also dynamically serve --layer-split 2 (2..4 shard).
+    let split_cfg = DistributedConfig {
+        local_layers: None,
+        layer_split: Some(2),
+        remote_full: false,
+        ..remote_cfg
+    };
+    let mut split_coord = DistributedCoordinator::connect(&split_cfg, weights_arc, recipe_arc, tok)
+        .await
+        .expect("dynamic sub-range split connect");
+    let split_res = split_coord
+        .generate_tokens(&[2, 5, 8], 5)
+        .await
+        .expect("dynamic sub-range split generate");
+    assert_eq!(split_res.token_ids, expected.tokens);
+    assert_eq!(split_res.mode, "pipeline");
+    drop(split_coord);
     let _ = srv_task.await;
     let _ = std::fs::remove_dir_all(temp_dir3);
 }

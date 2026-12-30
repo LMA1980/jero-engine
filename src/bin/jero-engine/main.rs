@@ -575,13 +575,14 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             return ExitCode::from(10);
         }
     };
-    let pool = match WorkerPool::new(affinity) {
+    let pool = match WorkerPool::with_coordination(affinity, config.coord) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("[jero-engine error] failed to start worker pool: {e}");
             return ExitCode::from(10);
         }
     };
+    let _ = weights.prepare_repacked_weights(Some(&pool));
 
     let sandbox_spec = build_daemon_sandbox_spec(&config, bind_ports, connect_ports);
     if let Err(e) = apply_engine_self_sandbox(&sandbox_spec, false) {
@@ -637,6 +638,7 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             n_ctx,
             raw_prompt: config.raw_prompt,
             ignore_eos: config.ignore_eos,
+            repeat_penalty_millis: config.repeat_penalty_millis,
             json: config.json,
             max_requests: config.max_requests,
             tls,
@@ -661,6 +663,7 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             n_ctx,
             raw_prompt: config.raw_prompt,
             ignore_eos: config.ignore_eos,
+            repeat_penalty_millis: config.repeat_penalty_millis,
             json: config.json,
             max_requests: config.max_requests,
             hardware_summary,
