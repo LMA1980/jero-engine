@@ -27,7 +27,7 @@ use crate::distributed::tls::{
     TlsClientSettings, build_mtls_client_config, parse_server_name, split_host_port,
     validate_loopback_insecure,
 };
-use crate::engine::{StopReason, sample_greedy_argmax};
+use crate::engine::{GenerationConfig, StopReason, sample_greedy_with_config};
 use crate::standalone::{
     OpenAiCallbackError, StandaloneTokenizer, load_standalone_tokenizer, serve_openai_with_params,
 };
@@ -443,6 +443,7 @@ pub struct DistributedCoordinator {
     n_ctx: usize,
     ignore_eos: bool,
     next_session_id: u64,
+    repeat_penalty_millis: u32,
     expected_arch: String,
     tls: Option<TlsClientSettings>,
     insecure_loopback: bool,
@@ -579,6 +580,7 @@ impl DistributedCoordinator {
             n_ctx: config.n_ctx,
             ignore_eos: config.ignore_eos,
             next_session_id: 1,
+            repeat_penalty_millis: config.repeat_penalty_millis,
             expected_arch,
             tls: config.tls.clone(),
             insecure_loopback: config.insecure_loopback,
@@ -664,15 +666,37 @@ impl DistributedCoordinator {
     ///
     /// # Errors
     /// Returns [`K3Error`] on RPC failure, context overflow, or invalid stage outputs.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "coordinates remote-full vs pipeline session open, prefill, decode, reconnect, and RPC metrics"
-    )]
     pub async fn generate_tokens_with_pool(
         &mut self,
         prompt_tokens: &[u32],
         max_tokens: usize,
         pool: Option<&WorkerPool>,
+    ) -> Result<DistributedGenerationResult, K3Error> {
+        self.generate_tokens_with_pool_and_penalty(
+            prompt_tokens,
+            max_tokens,
+            pool,
+            self.repeat_penalty_millis,
+        )
+        .await
+    }
+
+    /// Generates `max_tokens` deterministically across the distributed node topology, running
+    /// the local shard stage inside `pool`, applying `repeat_penalty_millis` in pipeline decode,
+    /// and retrying once after reconnecting stale RPC streams.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] on RPC failure, context overflow, or invalid stage outputs.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "coordinates remote-full vs pipeline session open, prefill, decode, reconnect, and RPC metrics"
+    )]
+    pub async fn generate_tokens_with_pool_and_penalty(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        pool: Option<&WorkerPool>,
+        repeat_penalty_millis: u32,
     ) -> Result<DistributedGenerationResult, K3Error> {
         if prompt_tokens.len() >= self.n_ctx {
             return Err(K3Error::ContextLengthExceeded {
@@ -777,9 +801,18 @@ impl DistributedCoordinator {
         let decode_start = Instant::now();
 
         if max_tokens > 0 {
-            let mut next_tok = sample_greedy_argmax(&logits).unwrap_or(0);
+            let gen_cfg = GenerationConfig {
+                stop_token_ids: stop_ids.clone(),
+                ignore_eos: self.ignore_eos,
+                repeat_penalty_millis,
+                repeat_last_n: 64,
+            };
+            let mut recent = prompt_tokens.to_vec();
+            let mut next_tok =
+                sample_greedy_with_config(&mut logits, &gen_cfg, &recent).unwrap_or(0);
             for _step in 0..max_tokens {
                 generated.push(next_tok);
+                recent.push(next_tok);
                 if !self.ignore_eos && stop_ids.contains(&next_tok) {
                     stop_reason = StopReason::EosToken { token_id: next_tok };
                     break;
@@ -795,7 +828,7 @@ impl DistributedCoordinator {
                 rpc_bytes_total = rpc_bytes_total.saturating_add(step_bytes);
                 rpc_rtts.push(step_rtt);
                 pos += 1;
-                next_tok = sample_greedy_argmax(&logits).unwrap_or(0);
+                next_tok = sample_greedy_with_config(&mut logits, &gen_cfg, &recent).unwrap_or(0);
             }
         }
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -841,61 +874,14 @@ pub async fn run_distributed<W: Write>(
 ) -> Result<(), K3Error> {
     let vocab = crate::distributed::pipeline::model_vocab_size(weights.as_ref());
     let tokenizer = load_standalone_tokenizer(weights.as_ref(), vocab);
-    let mut coord =
-        DistributedCoordinator::connect(config, Arc::clone(&weights), recipe, tokenizer.clone())
-            .await?;
 
     if let Some(listener) = openai_listener {
-        let model_id = weights.metadata().architecture().to_owned();
-        let rt = tokio::runtime::Handle::current();
-        let default_max = config.max_tokens;
-        let hardware = config.hardware_summary.clone();
-        let cluster = config.cluster_label.clone();
-        return serve_openai_with_params(
-            &listener,
-            &model_id,
-            &hardware,
-            &cluster,
-            if config.remote_full {
-                "distributed-remote-full"
-            } else {
-                "distributed-pipeline"
-            },
-            config.max_requests,
-            default_max,
-            &mut out,
-            |params| {
-                let ids = if params.is_chat {
-                    tokenizer.encode_chat_messages(&params.messages, params.enable_thinking)
-                } else {
-                    tokenizer.encode(&params.raw_prompt, config.raw_prompt)
-                };
-                if ids.len() >= config.n_ctx {
-                    return Err(OpenAiCallbackError::bad_request(format!(
-                        "prompt token length ({}) meets or exceeds configured n_ctx ({})",
-                        ids.len(),
-                        config.n_ctx
-                    )));
-                }
-                let eff_max = params
-                    .max_tokens
-                    .min(config.n_ctx.saturating_sub(ids.len()));
-                let res = rt
-                    .block_on(coord.generate_tokens_with_pool(&ids, eff_max, Some(pool)))
-                    .map_err(OpenAiCallbackError::from)?;
-                let mut text = res.text;
-                let mut stop = res.stop_reason;
-                if crate::standalone::trim_matched_stop_sequence(&mut text, &params.stop_sequences)
-                    && matches!(stop, StopReason::MaxTokens)
-                {
-                    stop = StopReason::EosToken {
-                        token_id: res.token_ids.last().copied().unwrap_or(0),
-                    };
-                }
-                Ok((ids.len(), res.token_ids, text, stop))
-            },
+        return serve_distributed_openai(
+            config, &weights, recipe, &tokenizer, pool, &listener, &mut out,
         );
     }
+
+    let mut coord = DistributedCoordinator::connect(config, weights, recipe, tokenizer).await?;
 
     let prompt = config
         .prompt
@@ -943,4 +929,170 @@ pub async fn run_distributed<W: Write>(
     }
     let _ = out.flush();
     Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn serve_distributed_openai<W: Write>(
+    config: &DistributedConfig,
+    weights: &Arc<LockedModelWeights>,
+    recipe: Arc<dyn ArchRecipe>,
+    tokenizer: &StandaloneTokenizer,
+    pool: &WorkerPool,
+    listener: &StdTcpListener,
+    out: &mut W,
+) -> Result<(), K3Error> {
+    type DistReq = (
+        Vec<u32>,
+        usize,
+        u32,
+        std::sync::mpsc::SyncSender<Result<DistributedGenerationResult, K3Error>>,
+    );
+
+    let model_id = weights.metadata().architecture().to_owned();
+    let mode_label = if config.remote_full {
+        "distributed-remote-full"
+    } else {
+        "distributed-pipeline"
+    };
+    let (init_tx, init_rx) = std::sync::mpsc::sync_channel::<Result<(), K3Error>>(1);
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<DistReq>();
+    let worker_weights = Arc::clone(weights);
+    let worker_tok = tokenizer.clone();
+
+    // Run DistributedCoordinator on a dedicated OS thread with its own current-thread Tokio
+    // runtime so synchronous HTTP handling never calls `block_on` inside an outer async runtime.
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            let local_rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = init_tx.send(Err(K3Error::CapabilityMismatch {
+                        architecture: "distributed".to_owned(),
+                        reason: format!("failed to create distributed worker runtime: {e}"),
+                    }));
+                    return;
+                }
+            };
+            let mut coord = match local_rt.block_on(DistributedCoordinator::connect(
+                config,
+                worker_weights,
+                recipe,
+                worker_tok,
+            )) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    return;
+                }
+            };
+            if init_tx.send(Ok(())).is_err() {
+                return;
+            }
+            while let Ok((ids, eff_max, penalty_millis, resp_tx)) = req_rx.recv() {
+                let res = local_rt.block_on(coord.generate_tokens_with_pool_and_penalty(
+                    &ids,
+                    eff_max,
+                    Some(pool),
+                    penalty_millis,
+                ));
+                let _ = resp_tx.send(res);
+            }
+        });
+
+        match init_rx.recv() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                drop(req_tx);
+                let _ = worker.join();
+                return Err(e);
+            }
+            Err(_) => {
+                drop(req_tx);
+                let _ = worker.join();
+                return Err(K3Error::CapabilityMismatch {
+                    architecture: "distributed".to_owned(),
+                    reason: "distributed worker exited before initialization".to_owned(),
+                });
+            }
+        }
+
+        let res = serve_openai_with_params(
+            listener,
+            &model_id,
+            &config.hardware_summary,
+            &config.cluster_label,
+            mode_label,
+            config.max_requests,
+            config.max_tokens,
+            out,
+            |params| {
+                let ids = if params.is_chat {
+                    tokenizer.encode_chat_messages(&params.messages, params.enable_thinking)
+                } else {
+                    tokenizer.encode(&params.raw_prompt, config.raw_prompt)
+                };
+                if ids.len() >= config.n_ctx {
+                    return Err(OpenAiCallbackError::bad_request(format!(
+                        "prompt token length ({}) meets or exceeds configured n_ctx ({})",
+                        ids.len(),
+                        config.n_ctx
+                    )));
+                }
+                let eff_max = params
+                    .max_tokens
+                    .min(config.n_ctx.saturating_sub(ids.len()));
+                let penalty_millis =
+                    params
+                        .repeat_penalty
+                        .map_or(config.repeat_penalty_millis, |rp| {
+                            if rp.is_finite() && rp >= 1.0 {
+                                #[expect(
+                                    clippy::cast_possible_truncation,
+                                    clippy::cast_sign_loss,
+                                    reason = "repeat_penalty is clamped to 1.0..=4.0"
+                                )]
+                                {
+                                    (rp.clamp(1.0, 4.0) * 1000.0).round() as u32
+                                }
+                            } else {
+                                1000
+                            }
+                        });
+                let (resp_tx, resp_rx) = std::sync::mpsc::sync_channel(1);
+                req_tx
+                    .send((ids.clone(), eff_max, penalty_millis, resp_tx))
+                    .map_err(|_| {
+                        OpenAiCallbackError::from(K3Error::CapabilityMismatch {
+                            architecture: "distributed".to_owned(),
+                            reason: "distributed worker thread terminated unexpectedly".to_owned(),
+                        })
+                    })?;
+                let out_res = resp_rx
+                    .recv()
+                    .map_err(|_| {
+                        OpenAiCallbackError::from(K3Error::CapabilityMismatch {
+                            architecture: "distributed".to_owned(),
+                            reason: "distributed worker dropped response channel".to_owned(),
+                        })
+                    })?
+                    .map_err(OpenAiCallbackError::from)?;
+                let mut text = out_res.text;
+                let mut stop = out_res.stop_reason;
+                if crate::standalone::trim_matched_stop_sequence(&mut text, &params.stop_sequences)
+                    && matches!(stop, StopReason::MaxTokens)
+                {
+                    stop = StopReason::EosToken {
+                        token_id: out_res.token_ids.last().copied().unwrap_or(0),
+                    };
+                }
+                Ok((ids.len(), out_res.token_ids, text, stop))
+            },
+        );
+        drop(req_tx);
+        let _ = worker.join();
+        res
+    })
 }

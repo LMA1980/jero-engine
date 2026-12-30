@@ -880,6 +880,121 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
     let _ = std::fs::remove_dir_all(temp_dir3);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn test_distributed_serve_openai_bridge_chat_completions() {
+    use jero_engine::distributed::run_distributed;
+
+    let certs = generate_mtls_certs("dist_openai_bridge");
+    let (temp_dir, model_path) = build_llama_4layer_gguf();
+    let inspector = MockMemoryInspector::new(1 << 32, 1 << 32);
+    let (weights, recipe, _) =
+        LockedModelWeights::open_with_options(&model_path, 64, &inspector, true)
+            .expect("open llama");
+    let weights_arc = Arc::new(weights);
+    let recipe_arc: Arc<dyn ArchRecipe> = Arc::from(recipe);
+
+    let rpc_listener = TcpListener::bind("127.0.0.1:0").expect("bind rpc");
+    let rpc_addr = rpc_listener.local_addr().expect("rpc addr").to_string();
+    let srv_cfg = RpcServerConfig {
+        bind_addr: rpc_addr.clone(),
+        layer_range: None,
+        n_ctx: 64,
+        node_id: "bridge-test-rpc".to_owned(),
+        hardware_summary: "test-remote".to_owned(),
+        tls: Some(TlsServerSettings {
+            ca_path: certs.ca_path.clone(),
+            cert_path: certs.server_cert.clone(),
+            key_path: certs.server_key.clone(),
+        }),
+        insecure_loopback: false,
+        max_connections: Some(4),
+    };
+    let srv_pool = WorkerPool::new(resolve_affinity(Some("auto"), None, Some(1)).expect("aff"))
+        .expect("srv pool");
+    let srv_w = Arc::clone(&weights_arc);
+    let srv_r = Arc::clone(&recipe_arc);
+    let srv_task = tokio::spawn(async move {
+        let mut sink = Vec::new();
+        run_rpc_server(srv_cfg, rpc_listener, srv_w, srv_r, srv_pool, &mut sink).await
+    });
+
+    for (label, layer_split, remote_full) in [
+        ("remote_full", None, true),
+        ("layer_split_2", Some(2), false),
+    ] {
+        let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind http");
+        let http_addr = http_listener.local_addr().expect("http addr");
+        let dist_cfg = DistributedConfig {
+            peers: vec![rpc_addr.clone()],
+            local_layers: None,
+            layer_split,
+            remote_full,
+            prompt: None,
+            max_tokens: 4,
+            n_ctx: 64,
+            raw_prompt: true,
+            ignore_eos: true,
+            repeat_penalty_millis: 1000,
+            json: false,
+            max_requests: Some(1),
+            tls: Some(TlsClientSettings {
+                ca_path: certs.ca_path.clone(),
+                cert_path: certs.client_cert.clone(),
+                key_path: certs.client_key.clone(),
+                server_name: Some("localhost".to_owned()),
+            }),
+            insecure_loopback: false,
+            hardware_summary: "local".to_owned(),
+            cluster_label: "auto".to_owned(),
+        };
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let body = r#"{"model":"synthetic","messages":[{"role":"user","content":"hi"}],"max_tokens":3,"repeat_penalty":1.1}"#;
+            let req = format!(
+                "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut stream = TcpStream::connect(http_addr).expect("connect http");
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .expect("timeout");
+            stream.write_all(req.as_bytes()).expect("write req");
+            stream.flush().expect("flush");
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp).expect("read resp");
+            resp
+        });
+        let pool = WorkerPool::new(resolve_affinity(Some("auto"), None, Some(1)).expect("aff"))
+            .expect("pool");
+        let mut sink = Vec::new();
+        run_distributed(
+            &dist_cfg,
+            Arc::clone(&weights_arc),
+            Arc::clone(&recipe_arc),
+            &pool,
+            Some(http_listener),
+            &mut sink,
+        )
+        .await
+        .expect("run_distributed serve_openai");
+        let resp = client.join().expect("client thread");
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK"),
+            "{label}: unexpected response: {resp}"
+        );
+        let (_, json_body) = resp.split_once("\r\n\r\n").expect("http body");
+        let parsed: serde_json::Value = serde_json::from_str(json_body).expect("json body");
+        assert!(
+            parsed["choices"][0]["message"]["content"].is_string(),
+            "{label}: missing content: {parsed}"
+        );
+        assert_eq!(parsed["usage"]["completion_tokens"].as_u64(), Some(3));
+    }
+    drop(srv_task);
+    let _ = std::fs::remove_dir_all(temp_dir);
+}
+
 #[test]
 fn unified_apple_m5_pools_dispatch_forward_lanes_while_k3_x100_fails_closed_on_a100() {
     use jero_engine::affinity::{MockCpuTopology, resolve_affinity_with};
