@@ -61,7 +61,11 @@ impl StandaloneTokenizer {
     }
 
     /// Formats messages using the GGUF `tokenizer.chat_template` when present or falls back to
-    /// architecture-matched `ChatML` framing for `qwen2`/`qwen3`/`qwen35`/`dory`/`lfm2`.
+    /// architecture-matched framing for `gemma*`/`qwen2`/`qwen3`/`qwen35`/`dory`/`dory2`/`lfm2`.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "dispatches embedded chat template or architecture-matched fallback framing"
+    )]
     fn format_messages_internal(
         tok: &GgufTokenizer,
         arch_name: &str,
@@ -88,9 +92,62 @@ impl StandaloneTokenizer {
                 },
             );
         }
+        if matches!(arch_name, "gemma4") {
+            let mut buf = String::new();
+            let has_sys = messages
+                .first()
+                .is_some_and(|(r, _)| r == "system" || r == "developer");
+            if enable_thinking == Some(true) && !has_sys {
+                buf.push_str("<|turn>system\n<|think|>\n<turn|>\n");
+            }
+            for (idx, (role, text)) in messages.iter().enumerate() {
+                let r = if role == "assistant" {
+                    "model"
+                } else if role == "developer" {
+                    "system"
+                } else {
+                    role.as_str()
+                };
+                buf.push_str("<|turn>");
+                buf.push_str(r);
+                buf.push('\n');
+                if idx == 0 && enable_thinking == Some(true) && r == "system" {
+                    buf.push_str("<|think|>\n");
+                }
+                buf.push_str(text);
+                buf.push_str("<turn|>\n");
+            }
+            buf.push_str("<|turn>model\n");
+            return buf;
+        }
+        if matches!(arch_name, "gemma" | "gemma2" | "gemma3" | "gemma3n") {
+            let mut buf = String::new();
+            for (role, text) in messages {
+                let r = if role == "assistant" {
+                    "model"
+                } else {
+                    role.as_str()
+                };
+                buf.push_str("<start_of_turn>");
+                buf.push_str(r);
+                buf.push('\n');
+                buf.push_str(text);
+                buf.push_str("<end_of_turn>\n");
+            }
+            buf.push_str("<start_of_turn>model\n");
+            return buf;
+        }
         if matches!(
             arch_name,
-            "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" | "dory" | "lfm2" | "lfm2moe"
+            "qwen2"
+                | "qwen3"
+                | "qwen3moe"
+                | "qwen35"
+                | "qwen35moe"
+                | "dory"
+                | "dory2"
+                | "lfm2"
+                | "lfm2moe"
         ) {
             let mut buf = String::new();
             if arch_name == "dory" {
@@ -104,7 +161,7 @@ impl StandaloneTokenizer {
                 buf.push_str("<|im_end|>\n");
             }
             buf.push_str("<|im_start|>assistant\n");
-            if arch_name == "dory" {
+            if matches!(arch_name, "dory" | "dory2") {
                 if enable_thinking == Some(true) {
                     buf.push_str("<think>\n");
                 } else {
@@ -282,6 +339,10 @@ pub struct StandaloneConfig {
     pub hardware_summary: String,
     /// Cluster label reported in JSON output and `/health`.
     pub cluster_label: String,
+    /// Optional recurrent loop override (`1..=4`) for `dory` / `dory2`.
+    pub recurrent_loops: Option<u32>,
+    /// Optional recurrent KV cache mode (`per_loop` / `last_loop`) for `dory` / `dory2`.
+    pub recurrent_kv_mode: Option<String>,
 }
 
 /// Parsed per-request parameters passed from the `OpenAI` HTTP layer to inference callbacks.
@@ -369,7 +430,14 @@ pub fn run_standalone<W: Write>(
         let n_layers = crate::distributed::pipeline::model_total_layers(weights);
         SingleSlotKvArena::with_dimensions_mlock(n_layers, 1, 8, config.n_ctx, false)?
     } else {
-        SingleSlotKvArena::new_with_mlock(weights.metadata(), config.n_ctx, false)?
+        SingleSlotKvArena::new_with_mlock_and_tuning(
+            weights.as_bytes(),
+            weights.metadata(),
+            config.n_ctx,
+            false,
+            config.recurrent_loops,
+            config.recurrent_kv_mode.as_deref(),
+        )?
     };
     let mut engine = SinglePromptEngine::new();
     let model_view = weights.model_view();

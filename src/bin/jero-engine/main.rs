@@ -555,7 +555,7 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
     let max_tokens = config.max_tokens.unwrap_or(64);
     let no_mlock = config.effective_memory_mode() != MemoryResidencyMode::StrictMlock;
     let inspector = SystemMemoryInspector::new();
-    let (weights, recipe, _fp) = match LockedModelWeights::open_with_options(
+    let (weights, mut recipe, _fp) = match LockedModelWeights::open_with_options(
         &config.model_path,
         n_ctx,
         &inspector,
@@ -567,6 +567,24 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             return ExitCode::from(12);
         }
     };
+    if (config.recurrent_loops.is_some() || config.recurrent_kv_mode.is_some())
+        && jero_engine::is_dory_family(weights.metadata().architecture())
+    {
+        match jero_core::GgufFile::parse(weights.as_bytes()).and_then(|gguf| {
+            jero_engine::apply_dory_runtime_overrides_gguf(
+                &gguf,
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
+            )
+        }) {
+            Ok(Some(overridden)) => recipe = overridden,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("[jero-engine error] invalid recurrent override: {e}");
+                return ExitCode::from(EXIT_INVALID_ARGS as u8);
+            }
+        }
+    }
 
     let affinity = match resolve_affinity(Some(&config.cluster), None, config.threads) {
         Ok(a) => a,
@@ -582,7 +600,12 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             return ExitCode::from(10);
         }
     };
-    let _ = weights.prepare_repacked_weights(Some(&pool));
+    if !matches!(
+        weights.metadata().architecture(),
+        "dory" | "dory2" | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+    ) {
+        let _ = weights.prepare_repacked_weights(Some(&pool));
+    }
 
     let sandbox_spec = build_daemon_sandbox_spec(&config, bind_ports, connect_ports);
     if let Err(e) = apply_engine_self_sandbox(&sandbox_spec, false) {
@@ -668,6 +691,8 @@ async fn run_non_uds_mode(config: WorkerConfig) -> ExitCode {
             max_requests: config.max_requests,
             hardware_summary,
             cluster_label: config.cluster,
+            recurrent_loops: config.recurrent_loops,
+            recurrent_kv_mode: config.recurrent_kv_mode,
         };
         run_standalone(
             &sa_cfg,
