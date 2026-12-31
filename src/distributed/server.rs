@@ -206,8 +206,12 @@ where
             RpcEnvelope::SessionOpenReq(req) => {
                 let mut exec = state.executor.lock().await;
                 exec.reset_kv();
-                let ok_range = usize::try_from(req.layer_start).ok() == Some(exec.range().start)
-                    && usize::try_from(req.layer_end).ok() == Some(exec.range().end);
+                let req_start = usize::try_from(req.layer_start).ok();
+                let req_end = usize::try_from(req.layer_end).ok();
+                let ok_range = match (req_start, req_end) {
+                    (Some(s), Some(e)) => s < e && s >= exec.range().start && e <= exec.range().end,
+                    _ => false,
+                };
                 let ok_ctx = usize::try_from(req.n_ctx).unwrap_or(usize::MAX) <= exec.n_ctx();
                 if !ok_range {
                     RpcEnvelope::SessionOpenResp(SessionOpenResponse {
@@ -269,12 +273,19 @@ where
                         continue;
                     }
                 };
-                let res = exec.execute_stage(
+                let active_range = LayerRange::new(
+                    usize::try_from(req.layer_start).unwrap_or(0),
+                    usize::try_from(req.layer_end).unwrap_or(0),
+                )
+                .ok();
+                let res = exec.execute_stage_with_pool(
                     usize::try_from(req.seq_pos).unwrap_or(0),
                     usize::try_from(req.seq_len).unwrap_or(0),
                     req.is_prefill,
                     &req.tokens,
                     &hidden,
+                    active_range,
+                    Some(&state.pool),
                 );
                 let compute_micros =
                     u64::try_from(start_t.elapsed().as_micros()).unwrap_or(u64::MAX);

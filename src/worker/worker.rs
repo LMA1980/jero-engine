@@ -16,7 +16,7 @@ use jero_core::ipc::protocol::{
     send_msg_frame,
 };
 use jero_core::ipc::shm::SharedMemoryArena;
-use jero_core::{GgufFile, GgufValue, K3Error, SafeTensorsFile};
+use jero_core::{CoordinationProfile, GgufFile, GgufValue, K3Error, SafeTensorsFile};
 use jero_tokenizer::GgufTokenizer;
 use zerocopy::FromBytes;
 
@@ -139,6 +139,7 @@ fn build_worker_pool(
     cluster: &str,
     compute_mask: u64,
     assigned_cores: &[usize],
+    coord: CoordinationProfile,
 ) -> (ClusterPhasePolicy, Option<WorkerPool>) {
     let preset = if cluster.eq_ignore_ascii_case("a100") {
         ClusterPreset::A100
@@ -171,7 +172,7 @@ fn build_worker_pool(
         a100_cores,
     };
 
-    if let Ok(pool) = WorkerPool::new(resolved) {
+    if let Ok(pool) = WorkerPool::with_coordination(resolved, coord) {
         return (phase_policy, Some(pool));
     }
 
@@ -197,7 +198,7 @@ fn build_worker_pool(
             x100_cores: fx,
             a100_cores: fa,
         };
-        if let Ok(pool) = WorkerPool::new(fallback_affinity) {
+        if let Ok(pool) = WorkerPool::with_coordination(fallback_affinity, coord) {
             return (phase_policy, Some(pool));
         }
     }
@@ -245,11 +246,14 @@ impl WorkerEngine {
 
         let stop_token_ids = discover_worker_stop_tokens(&weights);
         let (phase_policy, pool) =
-            build_worker_pool(&config.cluster, compute_mask, &assigned_cores);
+            build_worker_pool(&config.cluster, compute_mask, &assigned_cores, config.coord);
+        let _ = weights.prepare_repacked_weights(pool.as_ref());
         let prompt_engine = SinglePromptEngine::new()
             .with_phase_policy(phase_policy)
             .with_generation_config(
-                GenerationConfig::new().with_stop_token_ids(stop_token_ids.iter().copied()),
+                GenerationConfig::new()
+                    .with_stop_token_ids(stop_token_ids.iter().copied())
+                    .with_repeat_penalty_millis(config.repeat_penalty_millis, 64),
             );
 
         Ok(Self {

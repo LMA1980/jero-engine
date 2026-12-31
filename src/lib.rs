@@ -96,7 +96,7 @@ pub use engine::{
     GenerationConfig, PassTiming, SinglePromptEngine, StopReason, StreamAction,
     apply_fsm_logit_mask, compute_calibrated_binary_risk, execute_jump_forward_prefill,
     harvest_decision_logprobs, infer_logits_buffer_len, parse_llamaguard_hazard,
-    sample_greedy_argmax,
+    sample_greedy_argmax, sample_greedy_with_config,
 };
 pub use jero_core as k3_core;
 pub use jero_core::{

@@ -3,10 +3,23 @@
 use std::os::fd::RawFd;
 use std::path::PathBuf;
 
+use jero_core::CoordinationProfile;
+
 use crate::distributed::pipeline::LayerRange;
 use crate::memory::MemoryResidencyMode;
 
 use super::error::WorkerError;
+
+fn parse_coord_profile(raw: &str) -> Result<CoordinationProfile, WorkerError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "rayon" => Ok(CoordinationProfile::Rayon),
+        "spin" => Ok(CoordinationProfile::Spin),
+        "futex" => Ok(CoordinationProfile::Futex),
+        other => Err(WorkerError::InvalidArguments(format!(
+            "invalid coordination profile '{other}'; expected 'rayon', 'spin', or 'futex'"
+        ))),
+    }
+}
 
 fn is_supported_cluster(raw: &str) -> bool {
     matches!(
@@ -33,6 +46,8 @@ pub struct WorkerConfig {
     pub threads: Option<usize>,
     /// Explicit core pinning or affinity mask (e.g. `8` or `0x00FF`).
     pub affinity: Option<String>,
+    /// Multi-core worker pool coordination profile (`rayon`, `spin`, or `futex`).
+    pub coord: CoordinationProfile,
     /// Optional operator memlock ceiling override in bytes (`--memlock-limit`).
     pub memlock_limit: Option<u64>,
     /// Enable verbose diagnostic logging.
@@ -55,6 +70,8 @@ pub struct WorkerConfig {
     pub raw_prompt: bool,
     /// Suppress early EOS stopping (`--ignore-eos`).
     pub ignore_eos: bool,
+    /// Deterministic greedy repetition penalty in milli-units (`1000` = disabled, `--repeat-penalty`).
+    pub repeat_penalty_millis: u32,
     /// Emit structured JSON output (`--json`).
     pub json: bool,
     /// Optional OpenAI-compatible HTTP bind address (`--serve-openai <ip:port>`).
@@ -97,6 +114,7 @@ impl Default for WorkerConfig {
             cluster: "x100".to_owned(),
             threads: None,
             affinity: None,
+            coord: CoordinationProfile::Rayon,
             memlock_limit: None,
             verbose: false,
             listen: false,
@@ -108,6 +126,7 @@ impl Default for WorkerConfig {
             n_ctx: None,
             raw_prompt: false,
             ignore_eos: false,
+            repeat_penalty_millis: 1000,
             json: false,
             serve_openai: None,
             max_requests: None,
@@ -236,6 +255,9 @@ impl WorkerConfig {
         }
         if let Some(aff) = non_empty_env(&env_lookup, "JERO_ENGINE_AFFINITY") {
             config.affinity = Some(aff);
+        }
+        if let Some(coord_raw) = non_empty_env(&env_lookup, "JERO_ENGINE_COORD") {
+            config.coord = parse_coord_profile(&coord_raw)?;
         }
         if let Some(listen_raw) = non_empty_env(&env_lookup, "JERO_ENGINE_LISTEN") {
             config.listen = parse_env_bool("JERO_ENGINE_LISTEN", &listen_raw)?;
@@ -403,6 +425,14 @@ impl WorkerConfig {
                     }
                     config.affinity = Some(aff);
                 }
+                "--coord" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--coord requires a profile (rayon, spin, or futex)".to_owned(),
+                        )
+                    })?;
+                    config.coord = parse_coord_profile(&raw)?;
+                }
                 "--verbose" => {
                     config.verbose = true;
                 }
@@ -475,6 +505,31 @@ impl WorkerConfig {
                 }
                 "--ignore-eos" => {
                     config.ignore_eos = true;
+                }
+                "--repeat-penalty" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--repeat-penalty requires a float >= 1.0".to_owned(),
+                        )
+                    })?;
+                    let val = raw.parse::<f32>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!(
+                            "invalid --repeat-penalty '{raw}': {e}"
+                        ))
+                    })?;
+                    if !val.is_finite() || val < 1.0 || val > 4.0 {
+                        return Err(WorkerError::InvalidArguments(format!(
+                            "invalid --repeat-penalty '{raw}'; expected finite value in 1.0..=4.0"
+                        )));
+                    }
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::cast_sign_loss,
+                        reason = "val is clamped to 1.0..=4.0 so millis fits cleanly in 1000..=4000"
+                    )]
+                    {
+                        config.repeat_penalty_millis = (val * 1000.0).round() as u32;
+                    }
                 }
                 "--json" => {
                     config.json = true;
@@ -629,6 +684,8 @@ OPTIONS:
     --cluster <x100|a100>           Target compute cluster [default: x100]
     --threads <count>               Number of compute threads (max 6 on x100, max 8 on a100)
     --affinity <core|mask>          Explicit core pinning (e.g. 8, 0x003F, 0-5, 0xFF00)
+    --coord <rayon|spin|futex>      Worker pool coordination profile [default: rayon]
+    --repeat-penalty <float>        Deterministic greedy repetition penalty (1.0..=4.0) [default: 1.0]
     --memlock-limit <bytes>         Operator memlock ceiling override (bounded by 28 GiB)
     --listen                        Listen on socket rather than connecting to supervisor
     --daemon, --auto-mmap           Adaptive residency: mlock when fitting, else zero-copy mmap
@@ -647,6 +704,7 @@ ENVIRONMENT:
     JERO_ENGINE_CLUSTER             Default value for --cluster
     JERO_ENGINE_THREADS             Default value for --threads
     JERO_ENGINE_AFFINITY            Default value for --affinity
+    JERO_ENGINE_COORD               Default value for --coord (rayon|spin|futex)
     JERO_ENGINE_MEMLOCK_LIMIT       Default value for --memlock-limit
     JERO_ENGINE_LISTEN              Default value for --listen (1/true/yes/on)
     JERO_ENGINE_VERBOSE             Default value for --verbose (1/true/yes/on)
@@ -682,6 +740,64 @@ mod tests {
             WorkerConfig::parse_args(ver_args.into_iter()).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn test_coord_and_repeat_penalty_defaults_and_overrides() {
+        let base_args = vec![
+            "jero-engine".to_owned(),
+            "--model".to_owned(),
+            "/tmp/m.gguf".to_owned(),
+            "--standalone".to_owned(),
+        ];
+        let cfg = WorkerConfig::parse_args(base_args.into_iter())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg.coord, CoordinationProfile::Rayon);
+        assert_eq!(cfg.repeat_penalty_millis, 1000);
+
+        let override_args = vec![
+            "jero-engine".to_owned(),
+            "--model".to_owned(),
+            "/tmp/m.gguf".to_owned(),
+            "--standalone".to_owned(),
+            "--coord".to_owned(),
+            "spin".to_owned(),
+            "--repeat-penalty".to_owned(),
+            "1.15".to_owned(),
+        ];
+        let cfg2 = WorkerConfig::parse_args(override_args.into_iter())
+            .unwrap()
+            .unwrap();
+        assert_eq!(cfg2.coord, CoordinationProfile::Spin);
+        assert_eq!(cfg2.repeat_penalty_millis, 1150);
+
+        let env_cfg = WorkerConfig::parse_args_and_env(
+            vec![
+                "jero-engine".to_owned(),
+                "--model".to_owned(),
+                "/tmp/m.gguf".to_owned(),
+                "--standalone".to_owned(),
+            ]
+            .into_iter(),
+            |k| (k == "JERO_ENGINE_COORD").then(|| "futex".to_owned()),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(env_cfg.coord, CoordinationProfile::Futex);
+
+        let bad_penalty = WorkerConfig::parse_args(
+            vec![
+                "jero-engine".to_owned(),
+                "--model".to_owned(),
+                "/tmp/m.gguf".to_owned(),
+                "--standalone".to_owned(),
+                "--repeat-penalty".to_owned(),
+                "0.5".to_owned(),
+            ]
+            .into_iter(),
+        );
+        assert!(bad_penalty.is_err());
     }
 
     #[test]
