@@ -122,6 +122,55 @@ fn calculate_arena_layout(
     build_arena_layout(layer_count, elements_per_token, n_ctx)
 }
 
+fn dory_kv_layer_count_with_overrides(
+    dory: &jero_core::DoryMetadata,
+    fallback: usize,
+    loop_override: Option<u32>,
+    mode_override: Option<&str>,
+) -> Result<usize, K3Error> {
+    let loops = loop_override.unwrap_or_else(|| dory.num_loops());
+    if loops == 0 || loops > 4 {
+        return Err(K3Error::CapabilityMismatch {
+            architecture: "dory".to_owned(),
+            reason: format!("dory.num_loops override must be in 1..=4, got {loops}"),
+        });
+    }
+    let mode = match mode_override {
+        Some(raw) => jero_core::DoryKvCacheMode::parse_mode(raw)?,
+        None => dory.recurrent_kv_cache_mode(),
+    };
+    let pattern = dory.layer_pattern();
+    if pattern.is_empty() {
+        let virtual_layers = dory
+            .input_layer_count()
+            .saturating_add(dory.recurrent_layer_count().saturating_mul(loops))
+            .saturating_add(dory.output_layer_count());
+        return Ok(usize::try_from(virtual_layers).unwrap_or(fallback).max(1));
+    }
+    let bytes = pattern.as_bytes();
+    let n_in = dory.input_layer_count() as usize;
+    let n_rec = dory.recurrent_layer_count() as usize;
+    let n_out = dory.output_layer_count() as usize;
+    let is_attn = |i: usize| matches!(bytes.get(i % bytes.len()).copied(), Some(b'S' | b'*'));
+    let input_attn_count = (0..n_in).filter(|&i| is_attn(i)).count();
+    let rec_attn_per_loop = (n_in..n_in + n_rec).filter(|&i| is_attn(i)).count();
+    let out_attn = (n_in + n_rec..n_in + n_rec + n_out)
+        .filter(|&i| is_attn(i))
+        .count();
+    let rec_loops = match mode {
+        jero_core::DoryKvCacheMode::LastLoop => 1,
+        jero_core::DoryKvCacheMode::PerLoop => loops.max(1) as usize,
+    };
+    Ok(input_attn_count
+        .saturating_add(rec_attn_per_loop.saturating_mul(rec_loops))
+        .saturating_add(out_attn)
+        .max(1))
+}
+
+fn dory_kv_layer_count(dory: &jero_core::DoryMetadata, fallback: usize) -> usize {
+    dory_kv_layer_count_with_overrides(dory, fallback, None, None).unwrap_or(fallback.max(1))
+}
+
 impl SingleSlotKvArena {
     /// Allocates and locks an in-process single-slot KV cache arena sized for `n_ctx` tokens
     /// matching the given model metadata parameters (ADR-027, ADR-037, `kv-allocator.md`).
@@ -173,16 +222,7 @@ impl SingleSlotKvArena {
 
         let params = GgufHyperparams::from_metadata(metadata);
         let layer_count = if let Some(dory) = metadata.dory() {
-            let virtual_layers = dory
-                .input_layer_count()
-                .saturating_add(
-                    dory.recurrent_layer_count()
-                        .saturating_mul(dory.num_loops()),
-                )
-                .saturating_add(dory.output_layer_count());
-            usize::try_from(virtual_layers)
-                .unwrap_or(params.block_count)
-                .max(1)
+            dory_kv_layer_count(dory, params.block_count)
         } else {
             params.block_count.max(1)
         };
@@ -295,16 +335,7 @@ impl SingleSlotKvArena {
 
         let params = GgufHyperparams::from_gguf(gguf);
         let layer_count = if let Some(dory) = metadata.dory() {
-            let virtual_layers = dory
-                .input_layer_count()
-                .saturating_add(
-                    dory.recurrent_layer_count()
-                        .saturating_mul(dory.num_loops()),
-                )
-                .saturating_add(dory.output_layer_count());
-            usize::try_from(virtual_layers)
-                .unwrap_or(params.block_count)
-                .max(1)
+            dory_kv_layer_count(dory, params.block_count)
         } else {
             params.block_count.max(1)
         };
@@ -330,6 +361,84 @@ impl SingleSlotKvArena {
             .max(1);
 
         Self::with_dimensions_mlock(layer_count, head_count_kv, head_dim, n_ctx, lock_pages)
+    }
+
+    /// Allocates a single-slot KV arena honoring optional `dory` / `dory2` runtime loop count and
+    /// recurrent KV cache mode overrides.
+    ///
+    /// # Errors
+    /// Returns [`K3Error`] if overrides are invalid, the context window exceeds metadata limits,
+    /// or allocation/`mlock` fails.
+    pub fn new_with_mlock_and_tuning(
+        raw_bytes: &[u8],
+        metadata: &ModelMetadata,
+        n_ctx: usize,
+        lock_pages: bool,
+        loop_override: Option<u32>,
+        mode_override: Option<&str>,
+    ) -> Result<Self, K3Error> {
+        if loop_override.is_none() && mode_override.is_none() {
+            return Self::new_with_mlock(metadata, n_ctx, lock_pages);
+        }
+        let arch = metadata.architecture();
+        if arch == "dory2" {
+            #[cfg(feature = "jero-arch-dory")]
+            let layout = if let Ok(gguf) = GgufFile::parse(raw_bytes) {
+                let recipe = crate::memory::hydrate_dory2_recipe_from_gguf_for_sizing(&gguf)?;
+                crate::memory::compute_dory2_arena_layout_from_recipe(
+                    &recipe,
+                    n_ctx,
+                    loop_override,
+                    mode_override,
+                )?
+            } else {
+                crate::memory::compute_dory2_arena_layout(
+                    metadata,
+                    n_ctx,
+                    loop_override,
+                    mode_override,
+                )?
+            };
+            #[cfg(not(feature = "jero-arch-dory"))]
+            let layout = {
+                let _ = raw_bytes;
+                crate::memory::compute_dory2_arena_layout(
+                    metadata,
+                    n_ctx,
+                    loop_override,
+                    mode_override,
+                )?
+            };
+            return Self::allocate_dory2_layout(layout, n_ctx, lock_pages);
+        }
+        if arch == "dory"
+            && let Some(dory) = metadata.dory()
+        {
+            let params = GgufHyperparams::from_metadata(metadata);
+            let layer_count = dory_kv_layer_count_with_overrides(
+                dory,
+                params.block_count,
+                loop_override,
+                mode_override,
+            )?;
+            let head_count_kv = params.head_count_kv.max(1);
+            let head_dim = params
+                .key_length
+                .max(if metadata.head_count() == 0 {
+                    metadata.embedding_dim()
+                } else {
+                    0
+                })
+                .max(1);
+            return Self::with_dimensions_mlock(
+                layer_count,
+                head_count_kv,
+                head_dim,
+                n_ctx,
+                lock_pages,
+            );
+        }
+        Self::new_with_mlock(metadata, n_ctx, lock_pages)
     }
 
     fn allocate_dory2_layout(

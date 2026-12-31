@@ -102,6 +102,10 @@ pub struct WorkerConfig {
     pub tls_server_name: Option<String>,
     /// Permit plaintext RPC strictly on loopback addresses (`--insecure-loopback`).
     pub insecure_loopback: bool,
+    /// Optional recurrent loop override (`1..=4`, `--recurrent-loops`).
+    pub recurrent_loops: Option<u32>,
+    /// Optional recurrent KV cache mode (`per_loop` or `last_loop`, `--recurrent-kv-mode`).
+    pub recurrent_kv_mode: Option<String>,
 }
 
 impl Default for WorkerConfig {
@@ -142,6 +146,8 @@ impl Default for WorkerConfig {
             tls_key: None,
             tls_server_name: None,
             insecure_loopback: false,
+            recurrent_loops: None,
+            recurrent_kv_mode: None,
         }
     }
 }
@@ -200,11 +206,60 @@ impl WorkerConfig {
     /// # Errors
     /// Returns [`WorkerError::InvalidArguments`] if any environment value or CLI flag is invalid
     /// or required parameters are missing.
-    pub fn parse_args_and_env<I, F>(mut args: I, env_lookup: F) -> Result<Option<Self>, WorkerError>
+    pub fn parse_args_and_env<I, F>(args: I, env_lookup: F) -> Result<Option<Self>, WorkerError>
     where
         I: Iterator<Item = String>,
         F: Fn(&str) -> Option<String>,
     {
+        let raw_args: Vec<String> = args.collect();
+        // Handle -h/--help/-V/--version before validating environment variables.
+        let mut scan = raw_args.iter().skip(1);
+        while let Some(arg) = scan.next() {
+            match arg.as_str() {
+                "--" => break,
+                "-h" | "--help" => {
+                    print_usage();
+                    return Ok(None);
+                }
+                "-V" | "--version" => {
+                    println!("jero-engine {}", env!("CARGO_PKG_VERSION"));
+                    return Ok(None);
+                }
+                "--socket"
+                | "--socket-path"
+                | "--socket-fd"
+                | "--model"
+                | "--weights-path"
+                | "--model-id"
+                | "--threads"
+                | "--memlock-limit"
+                | "--cluster"
+                | "--affinity"
+                | "--coord"
+                | "--memory-mode"
+                | "--prompt"
+                | "--max-tokens"
+                | "--n-ctx"
+                | "--repeat-penalty"
+                | "--serve-openai"
+                | "--max-requests"
+                | "--rpc-listen"
+                | "--layer-range"
+                | "--peer"
+                | "--layer-split"
+                | "--local-layers"
+                | "--tls-ca"
+                | "--tls-cert"
+                | "--tls-key"
+                | "--tls-server-name"
+                | "--recurrent-loops"
+                | "--recurrent-kv-mode" => {
+                    let _ = scan.next();
+                }
+                _ => {}
+            }
+        }
+        let mut args = raw_args.into_iter();
         let mut config = Self::default();
         let mut explicit_memory_mode = false;
         let mut explicit_cluster = false;
@@ -625,6 +680,38 @@ impl WorkerConfig {
                 "--insecure-loopback" => {
                     config.insecure_loopback = true;
                 }
+                "--recurrent-loops" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--recurrent-loops requires an integer in 1..=4".to_owned(),
+                        )
+                    })?;
+                    let val = raw.parse::<u32>().map_err(|e| {
+                        WorkerError::InvalidArguments(format!(
+                            "invalid --recurrent-loops '{raw}': {e}"
+                        ))
+                    })?;
+                    if !(1..=4).contains(&val) {
+                        return Err(WorkerError::InvalidArguments(format!(
+                            "invalid --recurrent-loops '{val}'; expected 1..=4"
+                        )));
+                    }
+                    config.recurrent_loops = Some(val);
+                }
+                "--recurrent-kv-mode" => {
+                    let raw = args.next().ok_or_else(|| {
+                        WorkerError::InvalidArguments(
+                            "--recurrent-kv-mode requires 'per_loop' or 'last_loop'".to_owned(),
+                        )
+                    })?;
+                    let mode = raw.trim().to_ascii_lowercase();
+                    if !matches!(mode.as_str(), "per_loop" | "last_loop") {
+                        return Err(WorkerError::InvalidArguments(format!(
+                            "invalid --recurrent-kv-mode '{raw}'; expected 'per_loop' or 'last_loop'"
+                        )));
+                    }
+                    config.recurrent_kv_mode = Some(mode);
+                }
                 unknown => {
                     return Err(WorkerError::InvalidArguments(format!(
                         "unknown option '{unknown}'"
@@ -672,7 +759,7 @@ pub fn print_usage() {
         r"jero-engine: Isolated compute worker binary for the SpacemiT K3 platform.
 
 USAGE:
-    jero-engine --model <path> (--socket <path> | --socket-fd <fd>) [OPTIONS]
+    jero-engine --model <path> (--socket <path> | --socket-fd <fd> | --standalone | --rpc-listen <ip:port> | --distributed) [OPTIONS]
 
 REQUIRED (or via JERO_ENGINE_MODEL and JERO_ENGINE_SOCKET / JERO_ENGINE_SOCKET_FD):
     --model <path>                  Path to local GGUF or SafeTensors model weights file
@@ -681,11 +768,34 @@ REQUIRED (or via JERO_ENGINE_MODEL and JERO_ENGINE_SOCKET / JERO_ENGINE_SOCKET_F
 
 OPTIONS:
     --model-id <id>                 Logical model identifier (enables auto-mmap unless overridden)
-    --cluster <x100|a100>           Target compute cluster [default: x100]
-    --threads <count>               Number of compute threads (max 6 on x100, max 8 on a100)
+    --cluster <auto|x100|a100|m5*>  Target compute cluster [default: x100 / auto in standalone]
+    --threads <count>               Number of compute threads
     --affinity <core|mask>          Explicit core pinning (e.g. 8, 0x003F, 0-5, 0xFF00)
     --coord <rayon|spin|futex>      Worker pool coordination profile [default: rayon]
+    --recurrent-loops <1..=4>       Recurrent loop count override for dory/dory2 models
+    --recurrent-kv-mode <mode>      Recurrent KV mode: per_loop or last_loop
+    --standalone                    Run in-process without control-plane daemon IPC
+    --prompt <text>                 Single-prompt text input
+    --max-tokens <count>            Maximum generated tokens
+    --n-ctx <tokens>                Context window capacity
+    --raw-prompt                    Bypass chat template formatting
+    --ignore-eos                    Suppress early EOS stopping
     --repeat-penalty <float>        Deterministic greedy repetition penalty (1.0..=4.0) [default: 1.0]
+    --json                          Emit structured JSON output
+    --serve-openai <ip:port>        Serve OpenAI-compatible HTTP endpoint
+    --max-requests <count>          Optional request cap for --serve-openai
+    --rpc-listen <ip:port>          Start distributed RPC stage server
+    --layer-range <start..end>      Layer shard range for --rpc-listen
+    --distributed                   Run in distributed coordinator mode
+    --peer <host:port>              Remote peer RPC endpoint (repeatable)
+    --layer-split <K>               Split index K (0..K local, K..N remote)
+    --local-layers <start..end>     Explicit local layer shard range
+    --remote-full                   Dispatch full forward pass to --peer
+    --tls-ca <path>                 CA certificate PEM path for mTLS RPC
+    --tls-cert <path>               Leaf certificate PEM path for mTLS RPC
+    --tls-key <path>                Leaf private key PEM path for mTLS RPC
+    --tls-server-name <name>        Explicit TLS SNI / SAN override
+    --insecure-loopback             Permit plaintext RPC strictly on loopback addresses
     --memlock-limit <bytes>         Operator memlock ceiling override (bounded by 28 GiB)
     --listen                        Listen on socket rather than connecting to supervisor
     --daemon, --auto-mmap           Adaptive residency: mlock when fitting, else zero-copy mmap
