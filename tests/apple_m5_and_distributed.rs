@@ -494,6 +494,8 @@ fn test_standalone_cli_json_and_openai_http() {
         max_requests: None,
         hardware_summary: "test".to_owned(),
         cluster_label: "auto".to_owned(),
+        recurrent_loops: None,
+        recurrent_kv_mode: None,
     };
     let mut out = Vec::new();
     run_standalone(&cfg, &weights, recipe.as_ref(), &pool, None, &mut out).expect("standalone ok");
@@ -576,6 +578,8 @@ fn test_standalone_openai_400_on_ctx_overflow_and_stop_trimming() {
         max_requests: Some(2),
         hardware_summary: "test".to_owned(),
         cluster_label: "auto".to_owned(),
+        recurrent_loops: None,
+        recurrent_kv_mode: None,
     };
     let server_handle = std::thread::spawn(move || {
         let mut sink = Vec::new();
@@ -657,6 +661,8 @@ async fn test_mtls_pipeline_parity_synthetic_and_llama_and_untrusted_rejection()
             max_requests: None,
             hardware_summary: "baseline".to_owned(),
             cluster_label: "auto".to_owned(),
+            recurrent_loops: None,
+            recurrent_kv_mode: None,
         };
         run_standalone(
             &sa_cfg,

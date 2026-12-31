@@ -247,7 +247,12 @@ impl WorkerEngine {
         let stop_token_ids = discover_worker_stop_tokens(&weights);
         let (phase_policy, pool) =
             build_worker_pool(&config.cluster, compute_mask, &assigned_cores, config.coord);
-        let _ = weights.prepare_repacked_weights(pool.as_ref());
+        if !matches!(
+            weights.metadata().architecture(),
+            "dory" | "dory2" | "gemma" | "gemma2" | "gemma3" | "gemma3n" | "gemma4"
+        ) {
+            let _ = weights.prepare_repacked_weights(pool.as_ref());
+        }
         let prompt_engine = SinglePromptEngine::new()
             .with_phase_policy(phase_policy)
             .with_generation_config(

@@ -2057,7 +2057,11 @@ fn test_tier1_f16_05_doc_feature_diagnostic_tool_options() {
 fn test_tier1_f17_01_e2e_invokes_compiled_binary() {
     let out = run_diag(&["--version"]);
     assert!(out.status.success());
-    assert!(String::from_utf8_lossy(&out.stdout).contains("k3-diag"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("jero-diag") || stdout.contains("k3-diag"),
+        "unexpected --version output: {stdout}"
+    );
 }
 
 #[test]

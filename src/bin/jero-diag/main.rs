@@ -163,8 +163,8 @@ impl DiagConfig {
                     print_usage();
                     return Ok(None);
                 }
-                "--version" | "-v" => {
-                    println!("k3-diag {}", env!("CARGO_PKG_VERSION"));
+                "--version" | "-v" | "-V" => {
+                    println!("jero-diag {}", env!("CARGO_PKG_VERSION"));
                     return Ok(None);
                 }
                 "--model" | "-m" => {
@@ -696,7 +696,7 @@ pub const fn exit_code_for_error(err: &K3Error) -> u8 {
 
 fn print_usage() {
     println!(
-        "Usage: k3-diag --model <path> [options]\n\n\
+        "Usage: jero-diag --model <path> [options]\n\n\
          Standalone diagnostic model evaluation & jitter benchmarking tool for SpacemiT K3.\n\n\
          Options:\n  \
            -m, --model <path>     Path to local model file (GGUF)\n  \
@@ -733,7 +733,7 @@ fn print_usage() {
                --summary          Emit human-readable summary table\n  \
                --synthetic-matrix Run in-memory synthetic hardware matrix calibration (no --model)\n  \
            -h, --help             Show this help message\n  \
-           -v, --version          Show version information"
+           -v, -V, --version      Show version information"
     );
 }
 
@@ -1165,8 +1165,19 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         mut engine,
     ) = if let Some(policy) = config.phase_policy {
         let load_start = std::time::Instant::now();
-        let (locked_weights, recipe, footprint) =
+        let (locked_weights, mut recipe, footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        if (config.recurrent_loops.is_some() || config.recurrent_kv_mode.is_some())
+            && jero_engine::is_dory_family(locked_weights.metadata().architecture())
+            && let Ok(gguf) = jero_core::GgufFile::parse(locked_weights.as_bytes())
+            && let Some(overridden) = jero_engine::apply_dory_runtime_overrides_gguf(
+                &gguf,
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
+            )?
+        {
+            recipe = overridden;
+        }
         let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
         let (tokenizer, prompt_tokens) = if is_numerical_no_tok(recipe.architecture_id()) {
             (None, vec![0_u32])
@@ -1226,8 +1237,19 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
 
         // 2. Open model with flock(LOCK_SH), container parse, capability filter, pre-flight RAM admission, and mlock
         let load_start = std::time::Instant::now();
-        let (locked_weights, recipe, footprint) =
+        let (locked_weights, mut recipe, footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        if (config.recurrent_loops.is_some() || config.recurrent_kv_mode.is_some())
+            && jero_engine::is_dory_family(locked_weights.metadata().architecture())
+            && let Ok(gguf) = jero_core::GgufFile::parse(locked_weights.as_bytes())
+            && let Some(overridden) = jero_engine::apply_dory_runtime_overrides_gguf(
+                &gguf,
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
+            )?
+        {
+            recipe = overridden;
+        }
         let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
 
         // 3. Extract vocabulary/template and tokenize prompt in-process (skipped for numerical tensor models)
@@ -1281,10 +1303,13 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
         let mut observed_decode_cores = 0_u64;
         let mut any_decode = false;
         if repeat_count >= 3 && fault.is_none() && !is_abort_requested() {
-            let mut warmup_kv = SingleSlotKvArena::new_with_mlock(
+            let mut warmup_kv = SingleSlotKvArena::new_with_mlock_and_tuning(
+                locked_weights.as_bytes(),
                 locked_weights.metadata(),
                 n_ctx,
                 locked_weights.is_locked(),
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
             )?;
             let _ = engine.evaluate_prompt_with_pool(
                 recipe.as_ref(),
@@ -1307,10 +1332,13 @@ pub fn run_multi_run_benchmark<W: Write>(config: &DiagConfig, mut out: W) -> Res
             if is_abort_requested() {
                 break;
             }
-            let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+            let mut kv_arena = SingleSlotKvArena::new_with_mlock_and_tuning(
+                locked_weights.as_bytes(),
                 locked_weights.metadata(),
                 n_ctx,
                 locked_weights.is_locked(),
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
             )?;
             let ime_before = ime_vmadot_count();
             let mut summary = engine.evaluate_prompt_with_pool(
@@ -1687,8 +1715,19 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
     let (worker_pool, locked_weights, recipe, mut engine) = if let Some(policy) =
         config.phase_policy
     {
-        let (locked_weights, recipe, _footprint) =
+        let (locked_weights, mut recipe, _footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        if (config.recurrent_loops.is_some() || config.recurrent_kv_mode.is_some())
+            && jero_engine::is_dory_family(locked_weights.metadata().architecture())
+            && let Ok(gguf) = jero_core::GgufFile::parse(locked_weights.as_bytes())
+            && let Some(overridden) = jero_engine::apply_dory_runtime_overrides_gguf(
+                &gguf,
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
+            )?
+        {
+            recipe = overridden;
+        }
         let tokenizer_probe = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
         let probe_tokens =
             tokenizer_probe.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
@@ -1719,8 +1758,19 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
         let _ = bench::probe_cluster_ime(&resolved_affinity, config.cluster.as_deref(), ime_on)?;
 
         // 2. Open model with flock(LOCK_SH), container parse, capability filter, pre-flight RAM admission, and mlock (US-01.2, US-01.3, Scenario 1 & 3)
-        let (locked_weights, recipe, _footprint) =
+        let (locked_weights, mut recipe, _footprint) =
             LockedModelWeights::open_with_options(model_path, n_ctx, &inspector, config.no_mlock)?;
+        if (config.recurrent_loops.is_some() || config.recurrent_kv_mode.is_some())
+            && jero_engine::is_dory_family(locked_weights.metadata().architecture())
+            && let Ok(gguf) = jero_core::GgufFile::parse(locked_weights.as_bytes())
+            && let Some(overridden) = jero_engine::apply_dory_runtime_overrides_gguf(
+                &gguf,
+                config.recurrent_loops,
+                config.recurrent_kv_mode.as_deref(),
+            )?
+        {
+            recipe = overridden;
+        }
         let phase_policy = match config.split {
             Some(SplitStrategy::Row) => ClusterPhasePolicy::RowSplit,
             _ => ClusterPhasePolicy::Auto,
@@ -1734,10 +1784,13 @@ pub fn run_single_eval_session<W: Write>(config: &DiagConfig, mut out: W) -> Res
     };
 
     // 3. Extract vocabulary/template, allocate 16-token paged KV cache arena, and tokenize prompt in-process
-    let mut kv_arena = SingleSlotKvArena::new_with_mlock(
+    let mut kv_arena = SingleSlotKvArena::new_with_mlock_and_tuning(
+        locked_weights.as_bytes(),
         locked_weights.metadata(),
         n_ctx,
         locked_weights.is_locked(),
+        config.recurrent_loops,
+        config.recurrent_kv_mode.as_deref(),
     )?;
     let tokenizer = load_diag_tokenizer(Path::new(model_path), &locked_weights)?;
     let prompt_tokens = tokenizer.tokenize_prompt(prompt_text, !config.raw_prompt, n_ctx)?;
